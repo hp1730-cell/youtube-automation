@@ -464,9 +464,9 @@ POLL_SECONDS = int(os.getenv("POLL_SECONDS", "300"))
 # GitHub の定期実行は数時間遅れるのが普通なので、早朝から何度も起動をかけておき、
 # 早く起動できた回がこの時刻（JST）まで待ってから企画案を送る
 SEND_HOUR = int(os.getenv("PLAN_SEND_HOUR", "8"))
-EARLY_WAIT_MAX_MIN = 150                      # 送信時刻のこれより前に起動した回は、何もせず終わる（後の回に任せる）
+EARLY_WAIT_MAX_MIN = 340                      # 送信時刻のこれより前に起動した回は、何もせず終わる（後の回に任せる）。JST 2:20 以降に起動できれば 8:00 に送れる
 STARTED = datetime.now(JST)
-JOB_BUDGET = timedelta(hours=5, minutes=10)   # 1回の実行で使える時間（GitHub の上限より少し短く）
+JOB_BUDGET = timedelta(hours=5, minutes=50)   # 1回の実行で使える時間（GitHub の上限6時間・timeout-minutes 355 より少し短く）
 
 
 def wait_until_send_time() -> bool:
