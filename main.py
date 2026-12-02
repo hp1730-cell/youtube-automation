@@ -289,8 +289,14 @@ def call_groq(prompt: str, label: str, temperature: float, json_mode: bool) -> s
                 last_err = e
                 msg = str(e)
                 log.warning(f"Groq エラー: {msg[:200]}")
-                if "413" in msg or "404" in msg or "does not exist" in msg:
-                    break  # このモデルでは無理なので、すぐ次のモデルへ
+                body = getattr(e, "body", None)
+                err = body.get("error", body) if isinstance(body, dict) else None
+                salvage = err.get("failed_generation") if isinstance(err, dict) else None
+                if salvage and len(salvage) > 200:  # JSON の形が崩れただけなら、書けた中身を修復して使う
+                    log.info("崩れた JSON を修復して使います。")
+                    return salvage
+                if "413" in msg or "404" in msg or "does not exist" in msg or "429" in msg:
+                    break  # このモデルでは無理（大きすぎる・廃止・1分あたりの上限）なので、すぐ次のモデルへ
                 time.sleep(20)
     raise RuntimeError(f"Groq の呼び出しに失敗しました（{label}）: {last_err}")
 
@@ -555,6 +561,34 @@ def generate_script() -> tuple[Script, Review, str]:
         feedback = "\n".join(lines)
     best = expand_script(best, research)
     return best, best_review, research
+
+
+MIN_SCRIPT_RATIO = float(os.getenv("MIN_SCRIPT_RATIO", "0.6"))  # 目標のこの割合に届かない台本では動画を作らない
+SCRIPT_RETRY_WAIT_MIN = int(os.getenv("SCRIPT_RETRY_WAIT_MIN", "25"))  # AI が混んでいるとき、やり直すまで待つ分数
+
+
+def generate_script_checked():
+    """台本を書く。AI（Gemini）の混雑で予備の AI に切り替わり、台本が短くなったときは、
+    時間をおいて書き直す（最大2回）。それでも短ければ、3分程度の薄い動画は作らずに中止する。"""
+    global _GEMINI_SKIP_UNTIL
+    best = None
+    for attempt in range(3):
+        script, review, research = generate_script()
+        n = count_chars(script)
+        if best is None or n > count_chars(best[0]):
+            best = (script, review, research)
+        if n >= TARGET_CHARS * MIN_SCRIPT_RATIO:
+            return script, review, research
+        if attempt == 2:
+            break
+        log.warning(f"台本が短すぎます（{n}文字 / 目標 {TARGET_CHARS}文字）。{SCRIPT_RETRY_WAIT_MIN}分待って書き直します。")
+        notify_discord(f"⏳ AI が混み合っていて台本が短くなりました（{n}文字・約{n / CHARS_PER_MIN:.0f}分）。"
+                       f"{SCRIPT_RETRY_WAIT_MIN}分待って書き直します（{attempt + 1}/2回目）。")
+        time.sleep(SCRIPT_RETRY_WAIT_MIN * 60)
+        _GEMINI_SKIP_UNTIL = 0.0  # もう一度 Gemini から試す
+    n = count_chars(best[0])
+    raise RuntimeError(f"AI が混み合っていて、十分な長さの台本を書けませんでした（{n}文字 / 目標 {TARGET_CHARS}文字）。"
+                       "短い動画は作らずに中止しました。時間をおいて同じ企画で作り直してください。")
 
 
 def expand_script(script: Script, research: str) -> Script:
@@ -2505,7 +2539,7 @@ def main():
             script = Script.model_validate_json(script_path.read_text(encoding="utf-8"))
             log.info("既存の台本を使用します。")
         else:
-            script, review, _ = generate_script()
+            script, review, _ = generate_script_checked()
             script_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
             (WORK / "review.json").write_text(review.model_dump_json(indent=2), encoding="utf-8")
             chapters = "\n".join(f"　{i + 1}. {c.title}（{len(c.scenes)}シーン）" for i, c in enumerate(script.chapters))
