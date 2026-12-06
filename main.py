@@ -135,7 +135,8 @@ class Chapter(BaseModel):
 
 
 class Script(BaseModel):
-    video_title: str = Field(description="YouTube の動画タイトル（日本語、40文字以内）")
+    video_title: str = Field(description="YouTube の動画タイトル（日本語、20〜32文字）。【初心者向け】【徹底解説】などの飾りや"
+                                         "ハッシュタグは付けない。視聴者が「自分に関係ある」「なぜ？」と思う短い言い方にする")
     description: str = Field(description="動画の概要欄の本文（日本語、3〜5行）")
     tags: list[str] = Field(description="YouTube のタグ 8〜15個")
     thumbnail_text: str = Field(description="サムネイルに大きく載せる2行のコピー。1行目と2行目を改行(\\n)で区切り、各行2〜7文字。"
@@ -461,6 +462,12 @@ def build_script_prompt(research: str, feedback: str = "") -> str:
   判断は視聴者に任せる。事実（決定・数字・発言の記録）と意見・見通しを分けて話す。
 - 天皇家・皇室を扱うときは敬称を正しく付け、敬意のある言葉づかいにする。公式発表や歴史として確かなことだけを扱い、
   私生活のうわさや憶測は入れない。
+
+# 動画タイトル（video_title）の要件
+- 20〜32文字。【初心者向け】【2026年最新】【徹底解説】のような飾り、「〜を徹底解説」「〜とは？」で終わる説明調は使わない。
+- このチャンネルで伸びたタイトルの言い方にならう：「12月に手取りが減る恐怖の理由」「天皇陛下が極寒の中で臨む真夜中の秘儀」
+  「PC感染の時に電源を切ってはダメな理由」「60代から始める最強の血管を守る食事」。
+- 具体的な数字・意外な事実・「あなたの暮らしに関係ある」ことを1つ入れ、答えは書かずに続きを気にさせる。
 
 # 構成・話し方の要件
 - ナレーションはすべて自然な日本語の話し言葉（です・ます調）。音声合成で読み上げるため、
@@ -2103,6 +2110,18 @@ class ShortScene(BaseModel):
                                                 "出さないシーンは空文字")
 
 
+def topic_hashtags(tags: list[str], n: int) -> list[str]:
+    """台本のタグから、内容を表すハッシュタグを作る（#shortvideo のような中身のないタグは使わない）。"""
+    out = []
+    for t in tags:
+        t = re.sub(r"[\s#＃・、,.\-()（）「」]", "", t or "")
+        if 1 < len(t) <= 10 and t.lower() not in {"shorts", "short", "shortvideo", "shortsfeed", "雑学", "解説"}:
+            out.append("#" + t)
+        if len(out) >= n:
+            break
+    return out
+
+
 class Short(BaseModel):
     title: str = Field(description="ショートのタイトル（日本語、30文字以内、ハッシュタグは付けない）")
     hook_text: str = Field(description="画面上部にずっと表示する見出し。答えを言わずに続きが気になる問いかけか数字。"
@@ -2512,9 +2531,10 @@ def make_shorts(script: Script, long_tl: list[dict], tts: TTS, credits: list[str
             tl, wav = build_short_timeline(sh, tts, long_tl, i)
             r = ShortRenderer(tl, read_wav(wav), sh.hook_text)
             out = encode_video(r.frame, r.n_frames, (SW, SH), r.total, wav, WORK / f"short_{i}.mp4", f"ショート{i}")
-            title = sh.title.strip()[:90] + " #Shorts"
+            tags = topic_hashtags(script.tags, 3)
+            title = (sh.title.strip() + " " + " ".join(tags))[:95].strip()
             description = (f"{sh.title.strip()}\n\n▼本編はこちら\n{{MAIN_URL}}\n\n" + "\n".join(credits)
-                           + "\n\n#Shorts")
+                           + "\n\n" + " ".join(["#Shorts"] + topic_hashtags(script.tags, 6)))
             results.append({"file": out.name, "title": title, "description": description,
                             "duration_sec": round(r.total, 1)})
         except Exception as e:
