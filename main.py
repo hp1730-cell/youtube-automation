@@ -56,6 +56,9 @@ GEMINI_BUDGET_SEC = float(os.getenv("GEMINI_BUDGET_SEC", "300"))  # 1回の呼�
 
 # Gemini が使えないとき（混雑・上限超過）の予備。企画案と同じ Groq の無料枠を使う
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+# 任意：OpenRouter の無料モデル（openrouter.ai で無料登録・カード不要。Secrets に OPENROUTER_API_KEY）
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip() or None
+OPENROUTER_MODELS = [m.strip() for m in (os.getenv("OPENROUTER_MODELS") or "").split(",") if m.strip()]
 # Groq の予備モデル（左から順に試す）。実際に使えるものだけを API の一覧で確かめてから使う
 GROQ_MODELS = [m.strip() for m in (os.getenv("GROQ_MODELS") or
                "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3-32b,moonshotai/kimi-k2-instruct,"
@@ -237,8 +240,10 @@ def call_gemini(prompt: str, config, label: str, budget_sec: float = GEMINI_BUDG
                         break          # 上限超過は1回だけ待って再試行し、だめなら次のモデルへ
                     time.sleep(min(20, max(0, deadline - time.time())))
                     continue
-                # 混雑（503）などは、少しずつ間隔をあけて再試行
-                time.sleep(min(30 * (2 ** attempt), max(0, deadline - time.time())))
+                # 混雑（503）などは、1回だけ間隔をあけて再試行し、だめなら空いていることの多い軽いモデルへ
+                if attempt >= 1:
+                    break
+                time.sleep(min(30, max(0, deadline - time.time())))
         if not queue and not _DISCOVERED and models is None and time.time() < deadline:
             _DISCOVERED = True  # 候補が尽きたら、API の一覧から探す（1回だけ）
             queue = [m for m in _discover_models(client) if m not in _DEAD_MODELS]
@@ -256,13 +261,19 @@ def groq_models(client) -> list[str]:
     if _GROQ_AVAILABLE is None:
         try:
             ids = {m.id for m in client.models.list().data}
-            _GROQ_AVAILABLE = [m for m in GROQ_MODELS if m in ids] or GROQ_MODELS
+            _GROQ_AVAILABLE = [m for m in GROQ_MODELS if m in ids]
+            # 候補が廃止されても困らないよう、一覧にある他の文章生成モデルも後ろに足す（音声・安全判定用などは除く）
+            extra = sorted(i for i in ids if i not in _GROQ_AVAILABLE and not re.search(
+                r"whisper|tts|guard|playai|distil|orpheus|compound|prompt|safeguard|vision", i, re.I))
+            _GROQ_AVAILABLE += extra
+            _GROQ_AVAILABLE = _GROQ_AVAILABLE or GROQ_MODELS
             gone = [m for m in GROQ_MODELS if m not in ids]
             if gone:
                 log.info(f"Groq で使えないモデルを外しました: {', '.join(gone)}")
         except Exception as e:
             log.warning(f"Groq のモデル一覧を取得できませんでした: {e}")
             _GROQ_AVAILABLE = GROQ_MODELS
+        log.info(f"Groq で使うモデル: {', '.join(_GROQ_AVAILABLE)}")
     return _GROQ_AVAILABLE
 
 
@@ -276,10 +287,11 @@ def call_groq(prompt: str, label: str, temperature: float, json_mode: bool) -> s
     prompt_tokens = int(len(prompt) * 0.9) + 200
     max_out = max(2048, min(16000, GROQ_TPM - prompt_tokens))
     for model in groq_models(client):
+        use_json = json_mode
         for attempt in range(2):
             try:
                 log.info(f"Groq（{model}）: {label}（試行 {attempt + 1}）")
-                kwargs = {"response_format": {"type": "json_object"}} if json_mode else {}
+                kwargs = {"response_format": {"type": "json_object"}} if use_json else {}
                 r = client.chat.completions.create(
                     model=model, messages=[{"role": "user", "content": prompt}],
                     temperature=temperature, max_completion_tokens=max_out, **kwargs)
@@ -293,20 +305,116 @@ def call_groq(prompt: str, label: str, temperature: float, json_mode: bool) -> s
                 body = getattr(e, "body", None)
                 err = body.get("error", body) if isinstance(body, dict) else None
                 salvage = err.get("failed_generation") if isinstance(err, dict) else None
-                if salvage and len(salvage) > 200:  # JSON の形が崩れただけなら、書けた中身を修復して使う
+                if salvage and len(salvage) > 50:  # JSON の形が崩れただけなら、書けた中身を修復して使う
                     log.info("崩れた JSON を修復して使います。")
                     return salvage
+                if "json_validate_failed" in msg and use_json:
+                    use_json = False  # JSON モードの検査で落ちるなら、検査なしで書かせて後で修復する
+                    continue
                 if "413" in msg or "404" in msg or "does not exist" in msg or "429" in msg:
                     break  # このモデルでは無理（大きすぎる・廃止・1分あたりの上限）なので、すぐ次のモデルへ
                 time.sleep(20)
     raise RuntimeError(f"Groq の呼び出しに失敗しました（{label}）: {last_err}")
 
 
-# ---------- 共通の呼び出し口：Gemini → だめなら Groq ----------
+# ---------- Gemma（Gemini と同じ鍵で使える Google の無料モデル。Gemini とは別の枠） ----------
+
+_GEMMA: list[str] | None = None
+
+
+def gemma_models() -> list[str]:
+    """Gemini の鍵で使える Gemma のうち、大きいモデルから順に返す。"""
+    global _GEMMA
+    if _GEMMA is None:
+        _GEMMA = []
+        try:
+            for m in gemini_client().models.list():
+                name = (m.name or "").removeprefix("models/")
+                actions = getattr(m, "supported_actions", None) or []
+                size = re.search(r"-(\d+)b", name)
+                if (name.startswith("gemma-") and "generateContent" in actions and not re.search(r"\dn-|-e\d+b", name)
+                        and size and int(size.group(1)) >= 12):  # スマホ向けの小さいモデルは除く
+                    _GEMMA.append(name)
+        except Exception as e:
+            log.warning(f"Gemma の一覧を取得できませんでした: {e}")
+
+        def size(n: str):
+            v = re.findall(r"(\d+(?:\.\d+)?)", n)
+            return (float(v[0]) if v else 0, float(v[1]) if len(v) > 1 else 0)  # 世代, 大きさ
+        _GEMMA.sort(key=size, reverse=True)
+        if _GEMMA:
+            log.info(f"Gemma で使うモデル: {', '.join(_GEMMA[:2])}")
+    return _GEMMA[:2]
+
+
+def call_gemma(prompt: str, label: str, temperature: float) -> str:
+    from google.genai import types
+    last = None
+    for model in gemma_models():
+        try:
+            log.info(f"Gemma（{model}）: {label}")
+            resp = gemini_client().models.generate_content(
+                model=model, contents=prompt, config=types.GenerateContentConfig(temperature=temperature))
+            if (resp.text or "").strip():
+                return resp.text.strip()
+        except Exception as e:
+            last = e
+            log.warning(f"Gemma エラー: {str(e)[:160]}")
+    raise RuntimeError(f"Gemma の呼び出しに失敗しました（{label}）: {last}")
+
+
+# ---------- OpenRouter（任意。無料モデルを使う） ----------
+
+def call_openrouter(prompt: str, label: str, temperature: float) -> str:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OpenRouter の鍵が未設定")
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}"}
+    models = OPENROUTER_MODELS
+    if not models:  # 無料モデル（":free"）を一覧から選ぶ。文章の長い仕事に向く大きいものを優先
+        try:
+            data = requests.get("https://openrouter.ai/api/v1/models", headers=headers, timeout=30).json().get("data", [])
+            free = [d for d in data if str(d.get("id", "")).endswith(":free")
+                    and (d.get("context_length") or 0) >= 32000 and "vision" not in d["id"]]
+            free.sort(key=lambda d: -(d.get("context_length") or 0))
+            models = [d["id"] for d in free[:4]]
+        except Exception as e:
+            log.warning(f"OpenRouter のモデル一覧を取得できませんでした: {e}")
+    last = None
+    for model in models:
+        try:
+            log.info(f"OpenRouter（{model}）: {label}")
+            r = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, timeout=300, json={
+                "model": model, "temperature": temperature, "messages": [{"role": "user", "content": prompt}]})
+            text = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            if r.ok and text.strip():
+                return text.strip()
+            last = f"{r.status_code} {r.text[:150]}"
+        except Exception as e:
+            last = e
+        log.warning(f"OpenRouter エラー: {str(last)[:160]}")
+    raise RuntimeError(f"OpenRouter の呼び出しに失敗しました（{label}）: {last}")
+
+
+def call_backup(prompt: str, label: str, temperature: float, json_mode: bool) -> str:
+    """Gemini が使えないときの予備：Gemma → OpenRouter（鍵があれば）→ Groq の順に試す。"""
+    errors = []
+    for name, fn in (("Gemma", lambda: call_gemma(prompt, label, temperature) if GEMINI_API_KEY else None),
+                     ("OpenRouter", lambda: call_openrouter(prompt, label, temperature) if OPENROUTER_API_KEY else None),
+                     ("Groq", lambda: call_groq(prompt, label, temperature, json_mode=json_mode))):
+        try:
+            text = fn()
+            if text:
+                return text
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:120]}")
+    raise RuntimeError(f"予備の AI がどれも使えませんでした（{label}）: " + " / ".join(errors))
+
+
+# ---------- 共通の呼び出し口：Gemini → だめなら予備（Gemma・OpenRouter・Groq） ----------
 
 def _gemini_available() -> bool:
     if time.time() < _GEMINI_SKIP_UNTIL:
-        log.info("Gemini は直前に使えなかったため、Groq を使います。")
+        log.info("Gemini は直前に使えなかったため、予備の AI を使います。")
         return False
     return bool(GEMINI_API_KEY)
 
@@ -333,7 +441,7 @@ def llm_text(prompt: str, label: str, temperature: float = 0.3) -> str:
                 return resp.text.strip()
         except Exception as e:
             _gemini_failed(e)
-    return call_groq(prompt, label, temperature, json_mode=False)
+    return call_backup(prompt, label, temperature, json_mode=False)
 
 
 def llm_json(prompt: str, schema: type[BaseModel], label: str, temperature: float = 0.7):
@@ -352,12 +460,12 @@ def llm_json(prompt: str, schema: type[BaseModel], label: str, temperature: floa
             f"説明文やコードブロックは付けないこと。\n{schema_text}")
     last_err = None
     for _ in range(2):
-        raw = call_groq(full, label, temperature, json_mode=True)
+        raw = call_backup(full, label, temperature, json_mode=True)
         try:
             return schema.model_validate_json(repair_json(_strip_code_fence(raw)))
         except Exception as e:
             last_err = e
-            log.warning(f"Groq の出力を読み取れませんでした: {str(e)[:150]}")
+            log.warning(f"予備の AI の出力を読み取れませんでした: {str(e)[:150]}")
     raise RuntimeError(f"{label} に失敗しました: {last_err}")
 
 
@@ -579,8 +687,20 @@ def generate_script_checked():
     時間をおいて書き直す（最大2回）。それでも短ければ、3分程度の薄い動画は作らずに中止する。"""
     global _GEMINI_SKIP_UNTIL
     best = None
+    last_err = None
     for attempt in range(3):
-        script, review, research = generate_script()
+        try:
+            script, review, research = generate_script()
+        except Exception as e:  # AI がどれも使えなかった：すぐ失敗にせず、時間をおいて書き直す
+            last_err = e
+            log.warning(f"台本を書けませんでした: {str(e)[:200]}")
+            if attempt == 2:
+                break
+            notify_discord(f"⏳ AI が混み合っていて台本を書けませんでした。{SCRIPT_RETRY_WAIT_MIN}分待って書き直します"
+                           f"（{attempt + 1}/2回目）。")
+            time.sleep(SCRIPT_RETRY_WAIT_MIN * 60)
+            _GEMINI_SKIP_UNTIL = 0.0
+            continue
         n = count_chars(script)
         if best is None or n > count_chars(best[0]):
             best = (script, review, research)
@@ -593,6 +713,9 @@ def generate_script_checked():
                        f"{SCRIPT_RETRY_WAIT_MIN}分待って書き直します（{attempt + 1}/2回目）。")
         time.sleep(SCRIPT_RETRY_WAIT_MIN * 60)
         _GEMINI_SKIP_UNTIL = 0.0  # もう一度 Gemini から試す
+    if best is None:
+        raise RuntimeError(f"AI が混み合っていて、台本を書けませんでした（{str(last_err)[:150]}）。"
+                           "時間をおいて同じ企画で作り直してください。")
     n = count_chars(best[0])
     raise RuntimeError(f"AI が混み合っていて、十分な長さの台本を書けませんでした（{n}文字 / 目標 {TARGET_CHARS}文字）。"
                        "短い動画は作らずに中止しました。時間をおいて同じ企画で作り直してください。")
