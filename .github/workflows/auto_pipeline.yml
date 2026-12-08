@@ -140,6 +140,7 @@ jobs:
           CHAR_EXPRESSIONS: ${{ vars.CHAR_EXPRESSIONS }}        # 任意（未設定なら normal＝ずっと口パクで喋る）
           IMAGE_SOURCES: ${{ vars.IMAGE_SOURCES }}              # 任意（未設定なら 動画素材→写真の順。AIの絵は使わない）
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}         # 任意（動画素材を増やす。無料）
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }} # 任意（予備の AI。openrouter.ai の無料モデル）
           INPUT_VIDEO_TITLE: ${{ inputs.video_title }}
           INPUT_PLAN_TEXT: ${{ inputs.plan_text }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}   # 台本完成・失敗の通知用

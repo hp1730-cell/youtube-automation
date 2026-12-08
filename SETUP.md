@@ -225,3 +225,9 @@ Artifacts の `research.md`（取材メモ）と `review.json`（採点と指摘
 | 変数（Variables） | 既定値 | 説明 |
 |---|---|---|
 | `CHAR_EXPRESSIONS` | normal | 使う表情（normal / smile / surprised / thinking）。ここにない表情は、口パクする通常の顔になる。`normal` だけにすると、ずっと喋っている見た目になる |
+
+## 予備の AI（任意・無料）
+
+台本づくりの AI は「Gemini → Gemma → OpenRouter → Groq」の順に使います。
+- **Gemma**：Gemini と同じ鍵で使えます（設定不要）。Gemini とは別の無料枠です。
+- **OpenRouter**：[openrouter.ai](https://openrouter.ai) に無料登録（カード不要）→「Keys」で鍵を作り、Secrets に `OPENROUTER_API_KEY` として登録すると使われます。無料モデルは1日50回までです。
