@@ -80,6 +80,37 @@ def selfhelp_rule() -> str:
 SELFHELP_RULE = None  # 毎週ジャンルが変わるため、selfhelp_rule() で作る
 
 
+# 毎日の企画3つのうち、皇室の企画をいくつ入れるか（木曜は特別枠でさらに1つ増える）。0 で毎日の皇室枠なし
+IMPERIAL_DAILY = int(os.getenv("IMPERIAL_DAILY", "1"))
+IMPERIAL_WORDS = ("天皇", "皇室", "皇族", "皇后", "皇太子", "上皇", "陛下", "殿下", "内親王", "親王", "宮内庁", "皇居",
+                  "御所", "御用邸", "宮中", "即位", "大嘗祭", "新嘗祭", "歌会始", "皇位", "宮家", "皇統", "勅", "御陵", "天皇陵")
+
+
+def is_imperial(plan: dict) -> bool:
+    return any(w in plan_text_all(plan) for w in IMPERIAL_WORDS)
+
+
+IMPERIAL_DAILY_RULE = """
+# 毎日の「天皇家・皇室」の企画（このチャンネルで特に伸びているジャンル）
+- 3つのうち{n}つ目までは、天皇家・皇室をテーマにした企画にする（plans の先頭に置く）。トレンドにこだわらなくてよい。
+- 毎日違う切り口になるよう、次のような幅広いテーマから選ぶ：
+  ・宮中祭祀と年中行事（新嘗祭・四方拝・歳旦祭・歌会始・講書始・園遊会・一般参賀）とその意味
+  ・皇居・御所・御用邸・京都御所・正倉院・御料牧場など、皇室ゆかりの場所の知られざる中身
+  ・歴代天皇の逸話（古代〜昭和）、天皇の和歌や御製、天皇陵
+  ・皇室の仕組み（皇室典範、宮家、皇位継承の順位、宮内庁の仕事、皇室の予算・内廷費）
+  ・即位・大嘗祭・成年式・ご成婚など儀式の流れと意味、三種の神器
+  ・皇室と国民（災害のお見舞い、戦没者慰霊、行幸啓）、皇室外交と海外の王室との交流
+  ・皇室の暮らしの知られざる事実（お食事・ご趣味・ご公務の1日・皇室の乗り物など、公式に紹介されている範囲）
+- 敬意を持った言葉づかいにし、敬称を正しく付ける。公式発表や歴史として確かなことだけを扱い、
+  私生活のうわさ・ゴシップ・健康の憶測・特定の皇族への批判や揶揄は扱わない。
+- 皇位継承のように意見が分かれる話題は、それぞれの立場を公平に紹介し、どちらかに肩入れしない。
+"""
+
+
+def imperial_daily_rule() -> str:
+    return IMPERIAL_DAILY_RULE.format(n=IMPERIAL_DAILY) if IMPERIAL_DAILY > 0 else ""
+
+
 IMPERIAL_RULE = """
 # 今日は週1回の「天皇家・皇室」の日
 - 3つ目の企画（plans の3番目）は、天皇家・皇室をテーマにした企画にする。トレンドにこだわらなくてよい。
@@ -89,7 +120,7 @@ IMPERIAL_RULE = """
 - 公式に発表されたことや、歴史として確かめられることだけを扱う。私生活のうわさ、週刊誌的なゴシップ、
   健康状態の憶測、特定の皇族への批判や揶揄は扱わない。
 - 皇位継承のように意見が分かれる話題は、それぞれの立場の考えを公平に紹介し、どちらかに肩入れしない。
-- 1つ目と2つ目は、いつもどおりトレンドをもとにした企画にする。
+- 1つ目と2つ目は、いつもどおりの企画にする（毎日の皇室枠のルールはそのまま守る）。
 """
 
 POLITICS_RULE = """
@@ -309,10 +340,10 @@ def build_prompt(trends: list[str], popular: list[str], past: list[str] | None =
 - 速報性に頼りすぎず、数週間は見られる「解説・雑学・まとめ」の切り口にする。
 - 事実確認が難しいゴシップ、事件の被害者、政治的に偏った主張は避ける。
 - スポーツ（特にバスケットボール）に関する企画は出さない。試合・選手・チーム・リーグ・大会の話題も含めて、すべて対象外とする。
-- 3つは互いに柱や切り口を変える（同じ柱を2つまでにする）。
+- 3つは互いに切り口を変える（皇室の企画どうしでも、題材がかぶらないようにする）。
 - タイトルは、伸びた動画にならって「12月に手取りが減る本当の理由」「天皇陛下が真夜中に臨む秘儀」のように、
   視聴者が「自分に関係ある」「なぜ？」と思う短い言い方にする。【初心者向け】【徹底解説】のような飾りは付けない。
-{slot_rule()}{past_rule(past or [])}
+{imperial_daily_rule()}{slot_rule()}{past_rule(past or [])}
 # 出力
 次の形式の JSON のみを出力してください。
 {{"plans": [
@@ -404,13 +435,24 @@ def generate_valid_plans(prompt: str, past: list[str] | None = None) -> list[dic
     main_pool: list[dict] = []   # 企画1・2（特別枠がない日は1〜3）
     slot_pool: list[dict] = []   # 特別枠（企画3）
 
+    need_main = 2 if has_slot else 3
+
+    def picked_main() -> list[dict]:
+        """企画1・2（特別枠のない日は1〜3）を選ぶ。毎日の皇室枠の数だけ皇室の企画を先頭に入れる。"""
+        imp = [p for p in main_pool if is_imperial(p)][:IMPERIAL_DAILY]
+        rest = [p for p in main_pool if p not in imp]
+        return (imp + rest)[:need_main]
+
+    def imperial_ok() -> bool:
+        return sum(is_imperial(p) for p in picked_main()) >= min(IMPERIAL_DAILY, need_main)
+
     def enough() -> bool:
-        return (len(main_pool) >= 2 and slot_pool) if has_slot else len(main_pool) >= 3
+        return len(main_pool) >= need_main and (slot_pool or not has_slot) and imperial_ok()
 
     def result() -> list[dict]:
         if has_slot and slot_pool:
             slot_pool[0]["_slot"] = True  # 「特別枠の日です」の表示を付ける目印
-        return (main_pool[:2] + slot_pool[:1]) if has_slot else main_pool[:3]
+        return (picked_main() + slot_pool[:1]) if has_slot else picked_main()
 
     for attempt in range(4):
         plans = generate_plans(prompt)
@@ -436,6 +478,8 @@ def generate_valid_plans(prompt: str, past: list[str] | None = None) -> list[dic
         if dup:
             log.warning("過去の動画と似ている企画: " + " / ".join(dup))
             notes.append("次の企画は過去の動画と題材が同じだったので、まったく別の題材にする: " + " / ".join(dup))
+        if not imperial_ok():
+            notes.append(f"天皇家・皇室の企画が足りません。1つ目は必ず皇室の企画にする（{IMPERIAL_DAILY}つ）。")
         if main_pool or slot_pool:
             notes.append("次の企画はすでに採用済みなので、これらとも別の題材にする: "
                          + " / ".join(g.get("title", "") for g in main_pool + slot_pool))
