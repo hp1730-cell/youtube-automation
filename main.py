@@ -1191,6 +1191,40 @@ def fetch_wikimedia_video(keyword: str, used: set, need: float) -> tuple[str, fl
     return None
 
 
+STOP_EN = {"a", "an", "the", "of", "in", "on", "at", "with", "and", "or", "for", "to", "from", "by", "over", "into",
+           "close", "closeup", "up", "view", "shot", "footage", "video", "scene", "background", "slow", "motion",
+           "modern", "old", "ancient", "traditional", "historical", "historic", "detailed", "beautiful", "people"}
+_SEEN_TAGS: list[set] = []        # この動画で使った素材のタグ（ほぼ同じ映像を避ける）
+_SEEN_USERS: dict[str, int] = {}  # 投稿者ごとの使用数（同じ人の連作＝似た映像が続くのを避ける）
+MAX_PER_USER = 2
+
+
+def _words(text: str) -> set[str]:
+    out = set()
+    for w in re.findall(r"[a-zA-Z]+", (text or "").lower()):
+        if len(w) > 2 and w not in STOP_EN:
+            out.add(w[:-1] if w.endswith("s") and len(w) > 4 else w)  # 複数形をそろえる
+    return out
+
+
+def relevant(keyword: str, tags: str) -> int:
+    """検索語の中身の言葉が、素材のタグにいくつ入っているか（0 なら関係のない素材）。"""
+    return len(_words(keyword) & _words(tags))
+
+
+def near_duplicate(tags: str, user: str) -> bool:
+    t = _words(tags)
+    if user and _SEEN_USERS.get(user, 0) >= MAX_PER_USER:
+        return True
+    return any(t and len(t & o) / max(1, len(t | o)) >= 0.6 for o in _SEEN_TAGS)
+
+
+def remember_clip(tags: str, user: str) -> None:
+    _SEEN_TAGS.append(_words(tags))
+    if user:
+        _SEEN_USERS[user] = _SEEN_USERS.get(user, 0) + 1
+
+
 def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, float, str] | None:
     if not PIXABAY_API_KEY:
         return None
@@ -1201,14 +1235,20 @@ def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, floa
     except Exception as e:
         log.warning(f"Pixabay エラー: {e}")
         return None
-    for hit in sorted(hits, key=lambda h: h.get("duration", 0) < need):  # 長さが足りるものを優先
+    # 検索語に合うもの（タグに中身の言葉が多いもの）を優先し、次に長さが足りるもの
+    need_hits = 2 if len(_words(keyword)) >= 3 else 1
+    hits.sort(key=lambda h: (-relevant(keyword, h.get("tags", "")), h.get("duration", 0) < need))
+    for hit in hits:
         key = f"pixabay_video:{hit.get('id')}"  # 同じ動画のサイズ違いも「使用済み」として扱う
-        if key in used or hit.get("duration", 0) < min(need, 3):
-            continue
+        tags, user = hit.get("tags", ""), f"pixabay:{hit.get('user_id')}"
+        if (key in used or hit.get("duration", 0) < min(need, 3) or relevant(keyword, tags) < need_hits
+                or near_duplicate(tags, user)):
+            continue  # 使用済み・短すぎる・検索語と関係ない・ほぼ同じ映像
         for size in ("medium", "large"):  # 1280〜1920 幅を優先（4K は重いので後回し）
             v = (hit.get("videos") or {}).get(size) or {}
             url = v.get("url")
             if url and v.get("width", 0) >= 1280 and v.get("width", 0) > v.get("height", 1):
+                remember_clip(tags, user)
                 return url, float(hit["duration"]), "Pixabay", key
     return None
 
@@ -1229,7 +1269,11 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
                  and (f.get("width") or 0) > (f.get("height") or 1)]
         files.sort(key=lambda f: -(f.get("width") or 0))
         key = f"pexels:{v.get('id')}"
-        if files and v.get("duration", 0) >= min(need, 3) and key not in used:
+        tags = re.sub(r"[-/]", " ", str(v.get("url", "")))  # Pexels はページ URL に内容の言葉が入っている
+        user = f"pexels:{(v.get('user') or {}).get('id')}"
+        if (files and v.get("duration", 0) >= min(need, 3) and key not in used
+                and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user)):
+            remember_clip(tags, user)
             return files[0]["link"], float(v["duration"]), "Pexels", key
     return None
 
@@ -1362,7 +1406,7 @@ def is_specific(keyword: str) -> bool:
     """固有名詞（艦名・機体名・地名・組織名）を含む検索語か。例: JMSDF destroyer Izumo / F-35A / Tokyo station。
     「living room」のような一般的な語は、Wikimedia だと素人の映像ばかりになるので動画素材サイトを優先する。"""
     words = keyword.split()
-    return any(re.search(r"\d|[A-Z]{2,}", w) for w in words) or any(w[:1].isupper() for w in words[1:])
+    return any(re.search(r"\d|[A-Z]{2,}", w) or w[:1].isupper() for w in words)  # Shosoin・Tokyo など大文字始まりも固有名詞
 
 
 def get_scene_image(prompt: str, keyword: str, path: Path, seed: int, used: set | None = None) -> Path | None:
@@ -2378,15 +2422,20 @@ def build_short_timeline(short: Short, tts: TTS, long_tl: list[dict], idx: int) 
         shots = []
         for j in range(n):
             pick = None
+            in_scene = {sh_["image"] for sh_ in shots}
+            # カットを切り替えるなら別の素材にする（同じ素材の続きでカットを割ると、同じ映像が繰り返して見える）
             for i in pool:
                 c = long_tl[i]
                 length = c["duration"] + FADE if c.get("video") else 1e9  # 写真は何秒でも見せられる
-                if used_time.get(c["image"], 0.0) + cut <= length + 0.2:
+                if c["image"] not in in_scene and used_time.get(c["image"], 0.0) + cut <= length + 0.2:
                     pick = c
                     break
-            if pick is None:  # どれも使い切った：同じシーンの素材を最初から（別の寄り方で）
+            if pick is None and shots:  # 別の素材がない：カットを割らず、前のカットをそのまま長く見せる
+                shots[-1]["duration"] += cut
+                used_time[shots[-1]["image"]] = used_time.get(shots[-1]["image"], 0.0) + cut
+                continue
+            if pick is None:  # 章の素材を使い切った：同じシーンの素材の続き（最後のコマで止まる。最初からは流さない）
                 pick = long_tl[src]
-                used_time[pick["image"]] = 0.0
             start = used_time.get(pick["image"], 0.0)
             used_time[pick["image"]] = start + cut
             shots.append({"offset": j * cut, "duration": cut, "image": pick["image"], "video": pick.get("video"),
