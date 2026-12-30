@@ -1256,7 +1256,7 @@ def fetch_wikimedia(keyword: str, used: set) -> tuple[bytes, str, str] | None:
     """Wikimedia Commons から、自由に使える横長の実写写真を探す。（画像, URL, 出典の一文）を返す。"""
     try:
         res = requests.get("https://commons.wikimedia.org/w/api.php", headers=UA, timeout=30, params={
-            "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6, "gsrlimit": 20,
+            "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6, "gsrlimit": 40,
             "gsrsearch": f"{keyword} filetype:bitmap", "prop": "imageinfo",
             "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1920,
             "iiextmetadatafilter": "Artist|LicenseShortName"})
@@ -1294,7 +1294,7 @@ def fetch_pixabay(keyword: str, used: set) -> tuple[bytes, str, str] | None:
     try:
         res = requests.get("https://pixabay.com/api/", timeout=30, params={
             "key": PIXABAY_API_KEY, "q": keyword[:100], "image_type": "photo", "orientation": "horizontal",
-            "safesearch": "true", "per_page": 15, "min_width": 1280})
+            "safesearch": "true", "per_page": 50, "min_width": 1280})
         for hit in (res.json().get("hits", []) if res.ok else []):
             url, key = hit.get("largeImageURL"), f"pixabay_photo:{hit.get('id')}"
             if url and key not in used and not blocked(key, hit.get("tags", "")) \
@@ -1328,7 +1328,7 @@ def fetch_wikimedia_video(keyword: str, used: set, need: float) -> tuple[str, fl
     """Wikimedia Commons の実物の映像。（URL, 長さ, 出典）を返す。"""
     try:
         res = requests.get("https://commons.wikimedia.org/w/api.php", headers=UA, timeout=30, params={
-            "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6, "gsrlimit": 20,
+            "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6, "gsrlimit": 40,
             "gsrsearch": f"{keyword} filetype:video", "prop": "imageinfo",
             "iiprop": "url|size|mime|extmetadata", "iiextmetadatafilter": "Artist|LicenseShortName"})
         pages = sorted(res.json().get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
@@ -1393,7 +1393,7 @@ def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, floa
         return None
     try:
         res = requests.get("https://pixabay.com/api/videos/", timeout=30, params={
-            "key": PIXABAY_API_KEY, "q": keyword[:100], "safesearch": "true", "per_page": 15})
+            "key": PIXABAY_API_KEY, "q": keyword[:100], "safesearch": "true", "per_page": 50})
         hits = res.json().get("hits", []) if res.ok else []
     except Exception as e:
         log.warning(f"Pixabay エラー: {e}")
@@ -1425,7 +1425,7 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
     try:
         res = requests.get("https://api.pexels.com/videos/search", timeout=30,
                            headers={"Authorization": PEXELS_API_KEY},
-                           params={"query": keyword[:100], "per_page": 15, "orientation": "landscape"})
+                           params={"query": keyword[:100], "per_page": 40, "orientation": "landscape"})
         videos = res.json().get("videos", []) if res.ok else []
     except Exception as e:
         log.warning(f"Pexels エラー: {e}")
@@ -1492,7 +1492,19 @@ def concat_clips(parts: list[Path], out: Path, need: float) -> bool:
             p.with_suffix(".jpg").unlink(missing_ok=True)
 
 
-def get_scene_clip(t: dict, used: set) -> bool:
+def needs_japan(t: dict) -> bool:
+    """建物・街・風景・行事など「日本のどこか」が映るべきシーンか（検索語と話の中身で判断）。"""
+    kw = f"{t.get('search_keyword', '')} {t.get('video_keyword', '')}".lower()
+    return bool(set(re.findall(r"[a-z]+", kw)) & PLACE_WORDS) or any(
+        w in t.get("narration", "") for w in ("皇居", "御所", "宮殿", "神社", "寺", "城", "街", "町", "村", "庁", "儀式", "行事"))
+
+
+def japan_query(kw: str) -> str:
+    """動画素材サイトの検索語に「Japan」を付ける（付けないと外国の映像ばかり返ってくる）。"""
+    return kw if is_japan_text(kw) else f"Japan {kw}"
+
+
+def get_scene_clip(t: dict, used: set, sources: list[str] | None = None) -> bool:
     """動画素材を探してシーン用に整える。素材が短ければ、別の素材をつないで埋める（同じ映像のループはしない）。
     成功すれば t["video"] と t["image"]（最初のコマ）を入れて True。"""
     need = t["duration"] + FADE + 0.3
@@ -1502,14 +1514,16 @@ def get_scene_clip(t: dict, used: set) -> bool:
         return True
     vkws = _kw_variants(t.get("video_keyword") or t["search_keyword"])
     skws = _kw_variants(t["search_keyword"])
+    if needs_japan(t):  # 日本の場所の場面：素材サイトは「Japan ○○」で探す
+        vkws = list(dict.fromkeys([japan_query(k) for k in vkws] + [japan_query(k) for k in skws]))
     tries = []
-    order = list(IMAGE_SOURCES)
-    if "wikimedia_video" in order and not is_specific(t["search_keyword"]):  # 一般的な場面は動画素材サイトを先に
+    order = [s_ for s_ in (sources or IMAGE_SOURCES) if s_.endswith("_video")]
+    if "wikimedia_video" in order and not is_specific(t["search_keyword"]) and not needs_japan(t):  # 一般的な場面は動画素材サイトを先に
         order.remove("wikimedia_video")
         order.append("wikimedia_video")
     for src in order:
         if src == "wikimedia_video":
-            tries += [("Wikimedia", kw, fetch_wikimedia_video) for kw in skws if is_specific(kw)]
+            tries += [("Wikimedia", kw, fetch_wikimedia_video) for kw in skws if is_specific(kw) or needs_japan(t)]
         elif src == "pixabay_video":
             tries += [("Pixabay", kw, fetch_pixabay_video) for kw in vkws]
         elif src == "pexels_video":
@@ -1625,6 +1639,8 @@ class ShotVerdict(BaseModel):
     index: int = Field(description="シーン番号")
     ok: bool = Field(description="ナレーションの内容に合っていて、日本の話として不自然でなければ true")
     reason: str = Field(default="", description="NG の理由（短く）")
+    better_keyword: str = Field(default="", description="NG のとき、合う映像を探すための英語の検索語（2〜5語。"
+                                                        "日本の場所なら Japan や地名を入れる。例: Tokyo Imperial Palace gate）")
 
 
 class ShotVerdicts(BaseModel):
@@ -1655,7 +1671,7 @@ def _scene_frames(t: dict) -> bytes | None:
         return None
 
 
-def check_shots(timeline: list[dict], indices: list[int]) -> dict[int, str]:
+def check_shots(timeline: list[dict], indices: list[int]) -> dict[int, tuple[str, str]]:
     """AI（Gemini）に映像のコマとナレーションを見せ、関係ない映像を見つける。{シーン番号: NG の理由} を返す。"""
     from google.genai import types
     bad: dict[int, str] = {}
@@ -1664,12 +1680,13 @@ def check_shots(timeline: list[dict], indices: list[int]) -> dict[int, str]:
         batch = [i for i in indices[start:start + 8]]
         parts = [f"""YouTube の解説動画（日本の視聴者向け。テーマ：{INPUT_TITLE}）の各シーンに使う映像を確認してください。
 各シーンについて、ナレーションと、その映像から取り出した2コマの画像を渡します。
-次のどれかに当てはまる映像は ok=false にしてください（迷ったら false）：
+次のどれかにはっきり当てはまる映像だけ ok=false にしてください：
 - ナレーションの内容と関係がない（例：皇室の歴史の話なのに、関係のない城・海・外国の街）
 - 日本の話なのに、外国の建物・城・教会・街並み・風景が映っている
 - 話している場所と違う有名な場所（例：皇居の話なのに金閣寺）
 - 内容と矛盾する、不自然・不謹慎な映像
-身近な物（書類・硬貨・手元・自然の風景など）で、ナレーションと矛盾しなければ ok=true です。"""]
+身近な物（書類・硬貨・手元・自然の風景など）や、話の雰囲気に合う日本の風景で、ナレーションと矛盾しなければ ok=true です。
+ok=false にしたシーンには、合う映像を探すための英語の検索語（better_keyword）を付けてください。"""]
         for i in batch:
             t = timeline[i]
             img = _scene_frames(t)
@@ -1687,7 +1704,7 @@ def check_shots(timeline: list[dict], indices: list[int]) -> dict[int, str]:
             data = ShotVerdicts.model_validate_json(resp.text or "{}")
             for v in data.verdicts:
                 if not v.ok and v.index in batch:
-                    bad[v.index] = v.reason
+                    bad[v.index] = (v.reason, v.better_keyword.strip())
         except Exception as e:
             log.warning(f"映像の確認ができませんでした（タグによるチェックだけで進めます）: {str(e)[:150]}")
             break
@@ -1733,7 +1750,7 @@ def verify_footage(timeline: list[dict], base_seed: int) -> None:
             log.info(f"映像の確認：問題なし（{len(todo)}シーン）")
             return
         log.info(f"映像の確認：{len(bad)}シーンが話と合わないため差し替えます: "
-                 + " / ".join(f"{i + 1}（{r[:30]}）" for i, r in sorted(bad.items())[:12]))
+                 + " / ".join(f"{i + 1}（{r[0][:30]}）" for i, r in sorted(bad.items())[:12]))
         for i in bad:
             t = timeline[i]
             for k in t.get("clip_keys", []):
@@ -1748,20 +1765,46 @@ def verify_footage(timeline: list[dict], base_seed: int) -> None:
                 log.info(f"　シーン{i + 1}：合う映像がないため、見出しの画面にしました")
                 continue
             SCENE_CONTEXT = f"{INPUT_TITLE} {t.get('chapter_title', '')} {t.get('narration', '')}"
-            STRICT_JAPAN = True  # 差し替えでは、日本の映像だとタグで分かるものだけを探す
+            better = bad[i][1]
+            if better:  # AI が提案した検索語で探し直す
+                t["search_keyword"] = t["video_keyword"] = better
             t["clip_keys"] = []
+            # 差し替えでは、日本の場所の場面だけ「日本と分かる素材」に絞る（物や自然の場面は絞らない）
+            STRICT_JAPAN = needs_japan(t)
             try:
-                if not get_scene_clip(t, used):
-                    path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
-                    got = get_scene_image(t["image_prompt"], t["search_keyword"], path, base_seed + t["index"], used)
-                    if got:
-                        t["image"], t["clip_keys"] = str(got), [LAST_IMAGE_KEY]
-                    else:
-                        t["image"] = title_card(t, None)
+                if not find_footage(t, used, base_seed):
+                    t["image"] = title_card(t, None)
             finally:
                 STRICT_JAPAN = False
         todo = sorted(bad)
-    log.info("映像の確認が終わりました。")
+    cards = [t["index"] + 1 for t in timeline if t.get("card")]
+    log.info(f"映像の確認が終わりました（見出し画面 {len(cards)}シーン）。")
+    if len(cards) >= 3:
+        notify_discord(f"ℹ️ 合う映像が見つからず、{len(cards)}シーンを見出しの画面にしました（シーン {', '.join(map(str, cards[:12]))}）。")
+
+
+def find_footage(t: dict, used: set, base_seed: int) -> bool:
+    """シーンの映像を探す。日本の場所の場面は「本物の映像（Wikimedia）→ 本物の写真（Wikimedia）→ 日本と分かる素材」、
+    それ以外は「動画素材 → 写真」の順。見つかれば t["image"]（と動画なら t["video"]）を入れて True。"""
+    path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
+
+    def photo(sources: list[str]) -> bool:
+        global IMAGE_SOURCES
+        keep = IMAGE_SOURCES
+        IMAGE_SOURCES = [s_ for s_ in keep if s_ in sources] or sources
+        try:
+            got = get_scene_image(t["image_prompt"], t["search_keyword"], path, base_seed + t["index"], used)
+        finally:
+            IMAGE_SOURCES = keep
+        if got:
+            t["image"], t["clip_keys"] = str(got), [LAST_IMAGE_KEY]
+            return True
+        return False
+
+    if needs_japan(t):
+        return (get_scene_clip(t, used, ["wikimedia_video"]) or photo(["wikimedia"])
+                or get_scene_clip(t, used, ["pixabay_video", "pexels_video"]) or photo(["pixabay"]))
+    return get_scene_clip(t, used) or photo(["wikimedia", "pixabay"])
 
 
 def generate_images(timeline: list[dict], base_seed: int) -> None:
@@ -1773,20 +1816,14 @@ def generate_images(timeline: list[dict], base_seed: int) -> None:
     for t in timeline:
         log.info(f"映像 {t['index'] + 1}/{len(timeline)}")
         SCENE_CONTEXT = f"{INPUT_TITLE} {t.get('chapter_title', '')} {t.get('narration', '')}"
-        if get_scene_clip(t, used):  # まず動画素材
-            prev = t["image"]
-            videos += 1
+        if find_footage(t, used, base_seed):
+            if t.get("video"):
+                videos += 1
+            prev = prev or t["image"]
             time.sleep(IMAGE_INTERVAL)
             continue
-        path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
-        got = get_scene_image(t["image_prompt"], t["search_keyword"], path, base_seed + t["index"], used)
-        if got is None:  # 合う映像も写真もない：同じ映像の使い回しや関係ない映像はやめ、見出しの画面にする
-            got = title_card(t, prev)
-            t["clip_keys"] = []
-        else:
-            t["clip_keys"] = [LAST_IMAGE_KEY]
-        t["image"] = str(got)
-        prev = prev or t["image"]
+        # 合う映像も写真もない：同じ映像の使い回しや関係ない映像はやめ、見出しの画面にする
+        t["image"], t["clip_keys"] = title_card(t, prev), []
         time.sleep(IMAGE_INTERVAL)
     cards = sum(1 for t in timeline if t.get("card"))
     log.info(f"動画 {videos}・写真 {len(timeline) - videos - cards}・見出し画面 {cards}（全{len(timeline)}シーン）")
