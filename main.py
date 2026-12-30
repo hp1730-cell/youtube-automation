@@ -109,6 +109,7 @@ CHAR_EXPRESSIONS = {e.strip() for e in (os.getenv("CHAR_EXPRESSIONS") or "normal
 # 解説キャラクター（assets/character/*.png があれば画面右下に表示）
 CHARACTER_DIR = Path(os.getenv("CHARACTER_DIR", "assets/character"))
 CHARACTER_HEIGHT = int(os.getenv("CHARACTER_HEIGHT", "430"))
+CHAR_OUTLINE = os.getenv("CHAR_OUTLINE", "false").lower() == "true"  # キャラの周りの白フチ（既定はなし）
 TALK_SCALE = float(os.getenv("TALK_SCALE", "1.12"))  # 口パク素材と表情素材の顔の大きさを揃える倍率
 MOUTHS = ("a", "i", "u", "e", "o", "n")
 
@@ -1195,8 +1196,47 @@ LANDMARKS = [
      ("タイ", "ベトナム", "カンボジア", "インド", "ネパール")),
     (("buckingham", "versailles", "london", "paris", "eiffel", "new york", "white house"),
      ("イギリス", "英国", "フランス", "パリ", "ロンドン", "アメリカ", "米国", "ホワイトハウス")),
+    (("spain", "spanish", "tenerife", "canary", "canarias", "madrid", "barcelona", "andalusia", "portugal", "lisbon",
+      "italy", "italian", "rome", "venice", "florence", "greece", "greek", "santorini", "germany", "german",
+      "austria", "prague", "croatia", "turkey", "istanbul", "morocco", "egypt", "mexico", "brazil", "peru",
+      "russia", "moscow", "europe", "european", "medieval", "gothic", "castle europe", "scotland", "ireland",
+      "netherlands", "amsterdam", "switzerland", "malta", "dubai", "arab", "mosque", "cathedral", "church", "chapel",
+      "usa", "america", "american", "california", "canada", "australia", "africa", "african"),
+     ("スペイン", "ポルトガル", "イタリア", "ギリシャ", "ドイツ", "トルコ", "エジプト", "メキシコ", "ロシア", "ヨーロッパ",
+      "欧州", "教会", "大聖堂", "アメリカ", "米国", "カナダ", "オーストラリア", "アフリカ", "中東", "ドバイ", "海外", "外国")),
 ]
+# 建物・街・風景の映像は、日本のものだとタグで分かるものだけを使う（タグに国がないと外国の映像が多い）
+PLACE_WORDS = {"castle", "fortress", "fort", "palace", "temple", "shrine", "pagoda", "building", "architecture", "ruins",
+               "ruin", "city", "town", "village", "street", "harbor", "harbour", "port", "coast", "beach", "landscape",
+               "skyline", "bridge", "garden", "monument", "tower", "market", "square", "house", "mansion", "gate",
+               "wall", "fortification", "cityscape", "downtown", "landmark", "heritage", "historic", "historical"}
+JAPAN_WORDS = {"japan", "japanese", "nippon", "nihon", "tokyo", "kyoto", "osaka", "nara", "hokkaido", "okinawa",
+               "kamakura", "nikko", "hiroshima", "nagoya", "yokohama", "kobe", "sendai", "fukuoka", "kanazawa", "ise",
+               "izumo", "edo", "samurai", "shinto", "torii", "kokyo", "imperial palace", "shosoin", "ryokan", "tatami",
+               "shoji", "kimono", "zen", "sakura", "fuji"}
+
+
+def not_japan_place(text: str) -> bool:
+    """建物・街・風景の映像なのに、日本のものだと分からない（外国の映像の可能性が高い）なら True。"""
+    low = " " + re.sub(r"[_\-,/.]", " ", (text or "").lower()) + " "
+    words = set(low.split())
+    is_place = bool(words & PLACE_WORDS)
+    is_japan = any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", low) for w in JAPAN_WORDS)
+    abroad = any(j in SCENE_CONTEXT for j in ("海外", "外国", "世界の", "ヨーロッパ", "アメリカ", "中国", "韓国"))
+    return is_place and not is_japan and not abroad
 SCENE_CONTEXT = ""  # いま映像を探しているシーンの話（ナレーション・章・動画のタイトル）
+STRICT_JAPAN = False  # True のとき（差し替えのとき）は、タグで日本の映像だと分かるものだけを使う
+USED_KEYS: set[str] = set()  # この動画で使った素材（同じ素材を2回使わない）
+
+
+def is_japan_text(text: str) -> bool:
+    low = " " + re.sub(r"[_\-,/.]", " ", (text or "").lower()) + " "
+    return any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", low) for w in JAPAN_WORDS)
+
+
+def blocked(key: str, tags: str) -> bool:
+    """AI の確認で一度「関係ない」とされた素材と、差し替え時に日本と分からない素材を除く。"""
+    return key in REJECTED or (STRICT_JAPAN and not is_japan_text(tags))
 
 
 def wrong_place(text: str, keyword: str = "") -> str:
@@ -1231,6 +1271,7 @@ def fetch_wikimedia(keyword: str, used: set) -> tuple[bytes, str, str] | None:
         lic = _strip_html(meta.get("LicenseShortName", {}).get("value", ""))
         url = info.get("thumburl") or info.get("url")
         if (info.get("mime") != "image/jpeg" or NOT_PHOTO.search(title) or wrong_place(title, keyword)
+                or blocked(title, title)
                 or not FREE_LICENSE.search(lic)
                 or info.get("width", 0) < 1000 or info.get("width", 0) < info.get("height", 1) * 1.15
                 or not url or title in used):
@@ -1256,8 +1297,9 @@ def fetch_pixabay(keyword: str, used: set) -> tuple[bytes, str, str] | None:
             "safesearch": "true", "per_page": 15, "min_width": 1280})
         for hit in (res.json().get("hits", []) if res.ok else []):
             url, key = hit.get("largeImageURL"), f"pixabay_photo:{hit.get('id')}"
-            if url and key not in used and relevant(keyword, hit.get("tags", "")) >= 1 \
-                    and not wrong_place(hit.get("tags", ""), keyword):
+            if url and key not in used and not blocked(key, hit.get("tags", "")) \
+                    and relevant(keyword, hit.get("tags", "")) >= 1 \
+                    and not wrong_place(hit.get("tags", ""), keyword) and not not_japan_place(hit.get("tags", "")):
                 return requests.get(url, timeout=60).content, url, "Pixabay", key
     except Exception as e:
         log.warning(f"Pixabay エラー: {e}")
@@ -1300,6 +1342,7 @@ def fetch_wikimedia_video(keyword: str, used: set, need: float) -> tuple[str, fl
         lic = _strip_html(meta.get("LicenseShortName", {}).get("value", ""))
         url, dur = info.get("url"), float(info.get("duration") or 0)
         if (not str(info.get("mime", "")).startswith("video/") or NOT_PHOTO.search(title) or wrong_place(title, keyword)
+                or blocked(title, title)
                 or not FREE_LICENSE.search(lic) or info.get("width", 0) < 1280
                 or info.get("width", 0) < info.get("height", 1) * 1.2 or dur < min(need, 3)
                 or info.get("size", 0) > CLIP_MAX_MB << 20 or not url or title in used):
@@ -1361,11 +1404,11 @@ def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, floa
     for hit in hits:
         key = f"pixabay_video:{hit.get('id')}"  # 同じ動画のサイズ違いも「使用済み」として扱う
         tags, user = hit.get("tags", ""), f"pixabay:{hit.get('user_id')}"
-        if (key in used or hit.get("duration", 0) < min(need, 3) or relevant(keyword, tags) < need_hits
-                or near_duplicate(tags, user)):
+        if (key in used or blocked(key, tags) or hit.get("duration", 0) < min(need, 3)
+                or relevant(keyword, tags) < need_hits or near_duplicate(tags, user)):
             continue  # 使用済み・短すぎる・検索語と関係ない・ほぼ同じ映像
-        if (place := wrong_place(tags, keyword)):
-            log.info(f"　　× 話と違う場所の映像なので使いません（{place}）: {tags[:60]}")
+        if (place := wrong_place(tags, keyword)) or not_japan_place(tags):
+            log.info(f"　　× 話と違う場所・日本と分からない場所の映像なので使いません（{place or '国が不明'}）: {tags[:60]}")
             continue
         for size in ("medium", "large"):  # 1280〜1920 幅を優先（4K は重いので後回し）
             v = (hit.get("videos") or {}).get(size) or {}
@@ -1394,8 +1437,9 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
         key = f"pexels:{v.get('id')}"
         tags = re.sub(r"[-/]", " ", str(v.get("url", "")))  # Pexels はページ URL に内容の言葉が入っている
         user = f"pexels:{(v.get('user') or {}).get('id')}"
-        if (files and v.get("duration", 0) >= min(need, 3) and key not in used
-                and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user) and not wrong_place(tags, keyword)):
+        if (files and v.get("duration", 0) >= min(need, 3) and key not in used and not blocked(key, tags)
+                and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user) and not wrong_place(tags, keyword)
+                and not not_japan_place(tags)):
             remember_clip(tags, user)
             return files[0]["link"], float(v["duration"]), "Pexels", key
     return None
@@ -1481,6 +1525,7 @@ def get_scene_clip(t: dict, used: set) -> bool:
                 continue
             url, length, credit, key = got
             used.add(key)
+            t.setdefault("clip_keys", []).append(key)
             raw = IMG_DIR / f"raw_{t['index']:03d}"
             if not _download(url, raw):
                 continue
@@ -1532,6 +1577,9 @@ def is_specific(keyword: str) -> bool:
     return any(re.search(r"\d|[A-Z]{2,}", w) or w[:1].isupper() for w in words)  # Shosoin・Tokyo など大文字始まりも固有名詞
 
 
+LAST_IMAGE_KEY = ""
+
+
 def get_scene_image(prompt: str, keyword: str, path: Path, seed: int, used: set | None = None) -> Path | None:
     """写真を探して保存する。どこにもなければ None（呼び出し側で前の絵を使い回す）。"""
     if path.exists():
@@ -1553,6 +1601,8 @@ def get_scene_image(prompt: str, keyword: str, path: Path, seed: int, used: set 
             continue
         data, url, credit, key = got
         used.add(key)
+        global LAST_IMAGE_KEY
+        LAST_IMAGE_KEY = key
         try:
             prepare_image(data).save(path, "JPEG", quality=92)
         except Exception as e:
@@ -1567,9 +1617,156 @@ def get_scene_image(prompt: str, keyword: str, path: Path, seed: int, used: set 
     return None
 
 
+FOOTAGE_CHECK = os.getenv("FOOTAGE_CHECK", "true").lower() == "true"  # 選んだ映像を AI が目で見て確かめる
+REJECTED: set[str] = set()   # AI の確認で「関係ない」とされた映像（二度と使わない）
+
+
+class ShotVerdict(BaseModel):
+    index: int = Field(description="シーン番号")
+    ok: bool = Field(description="ナレーションの内容に合っていて、日本の話として不自然でなければ true")
+    reason: str = Field(default="", description="NG の理由（短く）")
+
+
+class ShotVerdicts(BaseModel):
+    verdicts: list[ShotVerdict]
+
+
+def _scene_frames(t: dict) -> bytes | None:
+    """シーンの映像から2コマ（序盤・後半）を横に並べた小さな画像を作る（AI に見せる用）。"""
+    try:
+        frames = []
+        if t.get("video"):
+            for frac in (0.2, 0.7):
+                tmp = IMG_DIR / f"chk_{t['index']:03d}_{int(frac * 10)}.jpg"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t['duration'] * frac:.2f}", "-i", t["video"],
+                                "-frames:v", "1", "-vf", "scale=384:216", str(tmp)], check=True, timeout=60)
+                frames.append(Image.open(tmp).convert("RGB"))
+                tmp.unlink(missing_ok=True)
+        else:
+            frames.append(Image.open(t["image"]).convert("RGB").resize((384, 216)))
+        sheet = Image.new("RGB", (384 * len(frames) + 8 * (len(frames) - 1), 216), (0, 0, 0))
+        for i, f in enumerate(frames):
+            sheet.paste(f, (i * 392, 0))
+        buf = io.BytesIO()
+        sheet.save(buf, "JPEG", quality=80)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning(f"確認用のコマを作れませんでした（シーン{t['index'] + 1}）: {e}")
+        return None
+
+
+def check_shots(timeline: list[dict], indices: list[int]) -> dict[int, str]:
+    """AI（Gemini）に映像のコマとナレーションを見せ、関係ない映像を見つける。{シーン番号: NG の理由} を返す。"""
+    from google.genai import types
+    bad: dict[int, str] = {}
+    models = sorted(GEMINI_MODELS, key=lambda m: "lite" not in m)  # 軽いモデルから（無料枠を節約）
+    for start in range(0, len(indices), 8):
+        batch = [i for i in indices[start:start + 8]]
+        parts = [f"""YouTube の解説動画（日本の視聴者向け。テーマ：{INPUT_TITLE}）の各シーンに使う映像を確認してください。
+各シーンについて、ナレーションと、その映像から取り出した2コマの画像を渡します。
+次のどれかに当てはまる映像は ok=false にしてください（迷ったら false）：
+- ナレーションの内容と関係がない（例：皇室の歴史の話なのに、関係のない城・海・外国の街）
+- 日本の話なのに、外国の建物・城・教会・街並み・風景が映っている
+- 話している場所と違う有名な場所（例：皇居の話なのに金閣寺）
+- 内容と矛盾する、不自然・不謹慎な映像
+身近な物（書類・硬貨・手元・自然の風景など）で、ナレーションと矛盾しなければ ok=true です。"""]
+        for i in batch:
+            t = timeline[i]
+            img = _scene_frames(t)
+            if img is None:
+                continue
+            parts.append(f"\n# シーン{i}\nナレーション：{t['narration']}")
+            parts.append(types.Part.from_bytes(data=img, mime_type="image/jpeg"))
+        if len(parts) <= 1:
+            continue
+        config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=ShotVerdicts,
+                                             temperature=0)
+        try:
+            resp = call_gemini(parts, config, f"映像の確認（{start + 1}〜{start + len(batch)}）", budget_sec=120,
+                               models=models)
+            data = ShotVerdicts.model_validate_json(resp.text or "{}")
+            for v in data.verdicts:
+                if not v.ok and v.index in batch:
+                    bad[v.index] = v.reason
+        except Exception as e:
+            log.warning(f"映像の確認ができませんでした（タグによるチェックだけで進めます）: {str(e)[:150]}")
+            break
+    return bad
+
+
+def title_card(t: dict, ref: str | None) -> str:
+    """どうしても合う映像がないシーン用：近くのシーンの映像をぼかした背景に、章の見出しを大きく出す画面。
+    関係のない映像を流すより、内容が伝わる文字の画面にする。"""
+    path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
+    try:
+        try:
+            bg = Image.open(ref).convert("RGB").resize((W, H))
+        except Exception:
+            bg = Image.new("RGB", (W, H), (25, 35, 55))
+        bg = bg.filter(ImageFilter.GaussianBlur(28))
+        bg = ImageEnhance.Brightness(bg).enhance(0.45)
+        d = ImageDraw.Draw(bg)
+        text = (t.get("chapter_title") or INPUT_TITLE or "")[:18]
+        font = _fit_font(text, W - 240, 120, 60)
+        w = d.textlength(text, font=font)
+        d.text(((W - w) / 2, H * 0.38), text, font=font, fill=(255, 255, 255), stroke_width=4,
+               stroke_fill=(0, 0, 0))
+        bg.save(path, "JPEG", quality=92)
+        t["card"] = True
+    except Exception as e:
+        log.warning(f"見出し画面を作れませんでした: {e}")
+        placeholder_image(t["index"]).save(path, "JPEG", quality=92)
+    return str(path)
+
+
+def verify_footage(timeline: list[dict], base_seed: int) -> None:
+    """選んだ映像を AI が目で見て確かめ、関係ないものは別の映像に差し替える（2回まで）。
+    それでも合う映像がなければ、関係ない映像は流さずに見出しの画面にする。"""
+    global SCENE_CONTEXT, STRICT_JAPAN
+    if not FOOTAGE_CHECK or not GEMINI_API_KEY:
+        return
+    todo = list(range(len(timeline)))
+    used = USED_KEYS
+    for rnd in range(3):
+        bad = check_shots(timeline, todo)
+        if not bad:
+            log.info(f"映像の確認：問題なし（{len(todo)}シーン）")
+            return
+        log.info(f"映像の確認：{len(bad)}シーンが話と合わないため差し替えます: "
+                 + " / ".join(f"{i + 1}（{r[:30]}）" for i, r in sorted(bad.items())[:12]))
+        for i in bad:
+            t = timeline[i]
+            for k in t.get("clip_keys", []):
+                REJECTED.add(k)
+            for suffix in (".mp4", ".jpg"):
+                (IMG_DIR / f"scene_{t['index']:03d}{suffix}").unlink(missing_ok=True)
+            t.pop("video", None)
+            if rnd == 2:  # 差し替えても合わなかった：見出しの画面にする
+                ok_near = [timeline[j] for j in sorted(range(len(timeline)), key=lambda j: abs(j - i))
+                           if j not in bad and timeline[j].get("chapter") == t.get("chapter")]
+                t["image"] = title_card(t, ok_near[0]["image"] if ok_near else None)
+                log.info(f"　シーン{i + 1}：合う映像がないため、見出しの画面にしました")
+                continue
+            SCENE_CONTEXT = f"{INPUT_TITLE} {t.get('chapter_title', '')} {t.get('narration', '')}"
+            STRICT_JAPAN = True  # 差し替えでは、日本の映像だとタグで分かるものだけを探す
+            t["clip_keys"] = []
+            try:
+                if not get_scene_clip(t, used):
+                    path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
+                    got = get_scene_image(t["image_prompt"], t["search_keyword"], path, base_seed + t["index"], used)
+                    if got:
+                        t["image"], t["clip_keys"] = str(got), [LAST_IMAGE_KEY]
+                    else:
+                        t["image"] = title_card(t, None)
+            finally:
+                STRICT_JAPAN = False
+        todo = sorted(bad)
+    log.info("映像の確認が終わりました。")
+
+
 def generate_images(timeline: list[dict], base_seed: int) -> None:
     IMG_DIR.mkdir(parents=True, exist_ok=True)
-    used: set[str] = set()   # 同じ素材を何度も使わない
+    used = USED_KEYS         # 同じ素材を何度も使わない（差し替えのときも同じ一覧を使う）
     prev = None
     videos = 0
     global SCENE_CONTEXT
@@ -1583,17 +1780,16 @@ def generate_images(timeline: list[dict], base_seed: int) -> None:
             continue
         path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
         got = get_scene_image(t["image_prompt"], t["search_keyword"], path, base_seed + t["index"], used)
-        if got is None and prev is not None:
-            got = prev  # 見つからなければ、前のシーンの写真を別の動きで使い回す（変な絵は出さない）
-            t["camera"] = {"zoom_in": "zoom_out", "zoom_out": "zoom_in",
-                           "pan_left": "pan_right", "pan_right": "pan_left"}.get(t["camera"], "zoom_in")
-        if got is None:
-            placeholder_image(base_seed + t["index"]).save(path, "JPEG", quality=92)
-            got = path
-        t["image"] = prev = str(got)
+        if got is None:  # 合う映像も写真もない：同じ映像の使い回しや関係ない映像はやめ、見出しの画面にする
+            got = title_card(t, prev)
+            t["clip_keys"] = []
+        else:
+            t["clip_keys"] = [LAST_IMAGE_KEY]
+        t["image"] = str(got)
+        prev = prev or t["image"]
         time.sleep(IMAGE_INTERVAL)
-    found = sum(1 for t in timeline if Path(t["image"]).name == f"scene_{t['index']:03d}.jpg") - videos
-    log.info(f"動画 {videos}・写真 {found}・使い回し {len(timeline) - videos - found}（全{len(timeline)}シーン）")
+    cards = sum(1 for t in timeline if t.get("card"))
+    log.info(f"動画 {videos}・写真 {len(timeline) - videos - cards}・見出し画面 {cards}（全{len(timeline)}シーン）")
 
 
 # ============================== 4. 映像 ==============================
@@ -1916,7 +2112,7 @@ def smoothstep(x: float) -> float:
 
 
 class Character:
-    """解説キャラクター。表情ごとの透過PNGを読み込み、白フチを付けて保持する。"""
+    """解説キャラクター。表情ごとの透過PNGを読み込んで保持する（白フチは CHAR_OUTLINE=true のときだけ）。"""
 
     def __init__(self, height: int):
         self.sprites: dict[str, Image.Image] = {}
@@ -1953,7 +2149,17 @@ class Character:
 
     def _prepare(self, img: Image.Image, height: int) -> Image.Image:
         img = img.crop(img.getbbox())
+        src_h = img.height
         img = img.resize((round(img.width * height / img.height), height), Image.LANCZOS)
+        # 輪郭の半透明の部分に残った背景の白い縁を1画素削り、輪郭をくっきりさせる
+        a_raw = img.getchannel("A")
+        a_trim = a_raw.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.6))
+        a_trim = ImageChops.multiply(a_raw, a_trim.point(lambda v: min(255, int(v * 1.15))))
+        rgb = img.convert("RGB")
+        # 元の素材より大きく引き伸ばしたときや縮めたときのぼやけを、軽いシャープで補う
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.4, percent=80 if height > src_h else 50, threshold=2))
+        img = rgb.convert("RGBA")
+        img.putalpha(a_trim)
         a0 = np.asarray(img.getchannel("A"))
         # 素材の上・左右が画像の端でまっすぐ切れているか（髪の毛が見切れている素材など）
         # 髪の先が端に少し触れているだけなら「切れている」とはみなさない（不透明な部分が辺の15%以上で判定）
@@ -1964,7 +2170,15 @@ class Character:
         pad = 12
         canvas = Image.new("RGBA", (img.width + pad * 2, img.height + pad), (0, 0, 0, 0))
         canvas.paste(img, (pad, pad), img)
-        # 背景から浮かせるための白フチ
+        if not CHAR_OUTLINE:
+            out = canvas
+        else:
+            out = self._white_outline(canvas)
+        return self._fade_cut_edges(out, pad, height, cut_top, cut_left, cut_right)
+
+    @staticmethod
+    def _white_outline(canvas: Image.Image) -> Image.Image:
+        # 背景から浮かせるための白フチ（CHAR_OUTLINE=true のときだけ）
         a = canvas.getchannel("A").point(lambda v: 255 if v > 90 else 0)
         # 太らせてからぼかし→しきい値で角を丸め、髪の毛先でフチがギザギザになるのを防ぐ
         a = a.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(8))
@@ -1973,8 +2187,12 @@ class Character:
         out = Image.new("RGBA", canvas.size, (255, 255, 255, 0))
         out.putalpha(a)
         out.alpha_composite(canvas)
+        return out
 
-        # 切れている辺は、白フチごとなめらかに消して「まっすぐな切れ目」を目立たなくする
+    @staticmethod
+    def _fade_cut_edges(out: Image.Image, pad: int, height: int, cut_top: bool, cut_left: bool,
+                        cut_right: bool) -> Image.Image:
+        # 切れている辺は、なめらかに消して「まっすぐな切れ目」を目立たなくする
         alpha = np.asarray(out.getchannel("A")).astype(np.float32)
         n = max(12, height // 9)
         ramp = np.linspace(0, 1, n, dtype=np.float32)
@@ -2391,7 +2609,7 @@ SHORT_GAP = 0.15                                          # ショートは間�
 PANEL_Y, PANEL_W, PANEL_H = 300, 1080, 810                # 中央の絵の位置と大きさ（4:3）
 SHORT_SUB_Y = 1130                                        # 字幕の上端
 IMPACT_Y = PANEL_Y + int(PANEL_H * 0.66)                  # 「ドン！」テロップの中心の高さ（絵の下寄り）
-SHORT_CHAR_H = int(os.getenv("SHORT_CHAR_HEIGHT", "560"))
+SHORT_CHAR_H = int(os.getenv("SHORT_CHAR_HEIGHT", "500"))  # 素材（約500画素）より大きく引き伸ばすとぼやけるため
 
 
 class ShortScene(BaseModel):
@@ -2872,6 +3090,7 @@ def main():
         timeline, narration_path = build_timeline(script, tts)
         seed = random.randint(1, 10_000_000)
         generate_images(timeline, seed)
+        verify_footage(timeline, seed)
         render_video(timeline, narration_path)
         make_thumbnail(script, timeline, seed + 99_999)
 

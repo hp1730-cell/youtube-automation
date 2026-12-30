@@ -231,3 +231,10 @@ Artifacts の `research.md`（取材メモ）と `review.json`（採点と指摘
 台本づくりの AI は「Gemini → Gemma → OpenRouter → Groq」の順に使います。
 - **Gemma**：Gemini と同じ鍵で使えます（設定不要）。Gemini とは別の無料枠です。
 - **OpenRouter**：[openrouter.ai](https://openrouter.ai) に無料登録（カード不要）→「Keys」で鍵を作り、Secrets に `OPENROUTER_API_KEY` として登録すると使われます。無料モデルは1日50回までです。
+
+## 映像の確認とキャラクターの見た目
+
+| 変数（Variables） | 既定値 | 説明 |
+|---|---|---|
+| `FOOTAGE_CHECK` | true | 選んだ映像を AI（Gemini）が目で見て、ナレーションと合わないもの・外国の建物などを差し替える |
+| `CHAR_OUTLINE` | false | true にすると、解説キャラの周りに白フチを付ける |
