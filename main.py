@@ -145,6 +145,8 @@ class Script(BaseModel):
     tags: list[str] = Field(description="YouTube のタグ 8〜15個")
     thumbnail_text: str = Field(description="サムネイルに大きく載せる2行のコピー。1行目と2行目を改行(\\n)で区切り、各行2〜7文字。"
                                             "単語の途中で改行しない。思わずクリックしたくなる強い言葉（例: スマホが\\n危ない！）")
+    topic_keyword: str = Field(default="", description="動画全体のテーマを表す英語の検索語2〜4語（例: Japanese Imperial Family / "
+                                                      "Tokyo Imperial Palace / Japanese national budget）。映像探しの最後の手がかりに使う")
     thumbnail_prompt: str = Field(description="サムネイル用の挿絵の英語プロンプト。動画の主題そのもの（例: スマホの話ならスマートフォン本体、"
                                               "お金の話なら紙幣や財布）を画面の左〜中央に大きくはっきり描く。明るく高コントラストで、背景はシンプル。"
                                               "画面の右側3分の1は人物を置くので主題を置かない。人物・文字・ロゴは描かない。")
@@ -645,8 +647,10 @@ def build_script_prompt(research: str, feedback: str = "") -> str:
   （例: JMSDF destroyer Izumo / F-35A Lightning II / Kashiwazaki-Kariwa Nuclear Power Plant / Bank of Japan building）。
   抽象的な話（心・お金の考え方など）は、その場面を表す身近な物（例: stack of Japanese yen coins, calendar on desk, sunrise over city）。
   人物の顔写真、スポーツの試合、ロゴになる語は避ける。
-- video_keyword は、動画素材サイトで見つかる「動きのある一般的な場面」を英語2〜4語で
-  （例: warship sailing at sea / fighter jet takeoff / nuclear power plant cooling tower / busy Tokyo street / coins falling）。
+- video_keyword は、動画素材を探す英語3〜5語。search_keyword と同じ「そのシーンの主役の言葉」（固有名詞や具体的な物の名前）を
+  必ず入れ、そこに動きや様子を足す。日本の場所・行事・組織なら Japan か地名も必ず入れる。
+  主役の言葉が入らない一般的な言葉だけ（historic stone building / art museum interior / ancient temple など）にしない。
+  （例: Tokyo Imperial Palace moat / Shosoin treasure house Nara / JMSDF destroyer sailing / Japanese yen coins falling）。
 - camera は単調にならないよう、zoom_in / zoom_out / pan_left / pan_right を織り交ぜる。
 {feedback}"""
 
@@ -846,8 +850,10 @@ def expand_script(script: Script, research: str) -> Script:
   （例: JMSDF destroyer Izumo / F-35A Lightning II / Kashiwazaki-Kariwa Nuclear Power Plant / Bank of Japan building）。
   抽象的な話（心・お金の考え方など）は、その場面を表す身近な物（例: stack of Japanese yen coins, calendar on desk, sunrise over city）。
   人物の顔写真、スポーツの試合、ロゴになる語は避ける。
-- video_keyword は、動画素材サイトで見つかる「動きのある一般的な場面」を英語2〜4語で
-  （例: warship sailing at sea / fighter jet takeoff / nuclear power plant cooling tower / busy Tokyo street / coins falling）。
+- video_keyword は、動画素材を探す英語3〜5語。search_keyword と同じ「そのシーンの主役の言葉」（固有名詞や具体的な物の名前）を
+  必ず入れ、そこに動きや様子を足す。日本の場所・行事・組織なら Japan か地名も必ず入れる。
+  主役の言葉が入らない一般的な言葉だけ（historic stone building / art museum interior / ancient temple など）にしない。
+  （例: Tokyo Imperial Palace moat / Shosoin treasure house Nara / JMSDF destroyer sailing / Japanese yen coins falling）。
 - title は「{ch.title}」のままにする。"""
             try:
                 new = llm_json(prompt, Chapter, f"第{i + 1}章の書き足し", temperature=0.7)
@@ -1297,7 +1303,7 @@ def fetch_pixabay(keyword: str, used: set) -> tuple[bytes, str, str] | None:
             "safesearch": "true", "per_page": 50, "min_width": 1280})
         for hit in (res.json().get("hits", []) if res.ok else []):
             url, key = hit.get("largeImageURL"), f"pixabay_photo:{hit.get('id')}"
-            if url and key not in used and not blocked(key, hit.get("tags", "")) \
+            if url and key not in used and not blocked(key, hit.get("tags", "")) and matches_subject(hit.get("tags", "")) \
                     and relevant(keyword, hit.get("tags", "")) >= 1 \
                     and not wrong_place(hit.get("tags", ""), keyword) and not not_japan_place(hit.get("tags", "")):
                 return requests.get(url, timeout=60).content, url, "Pixabay", key
@@ -1405,7 +1411,7 @@ def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, floa
         key = f"pixabay_video:{hit.get('id')}"  # 同じ動画のサイズ違いも「使用済み」として扱う
         tags, user = hit.get("tags", ""), f"pixabay:{hit.get('user_id')}"
         if (key in used or blocked(key, tags) or hit.get("duration", 0) < min(need, 3)
-                or relevant(keyword, tags) < need_hits or near_duplicate(tags, user)):
+                or relevant(keyword, tags) < need_hits or not matches_subject(tags) or near_duplicate(tags, user)):
             continue  # 使用済み・短すぎる・検索語と関係ない・ほぼ同じ映像
         if (place := wrong_place(tags, keyword)) or not_japan_place(tags):
             log.info(f"　　× 話と違う場所・日本と分からない場所の映像なので使いません（{place or '国が不明'}）: {tags[:60]}")
@@ -1438,6 +1444,7 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
         tags = re.sub(r"[-/]", " ", str(v.get("url", "")))  # Pexels はページ URL に内容の言葉が入っている
         user = f"pexels:{(v.get('user') or {}).get('id')}"
         if (files and v.get("duration", 0) >= min(need, 3) and key not in used and not blocked(key, tags)
+                and matches_subject(tags)
                 and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user) and not wrong_place(tags, keyword)
                 and not not_japan_place(tags)):
             remember_clip(tags, user)
@@ -1463,10 +1470,54 @@ def prepare_clip(src: Path, out: Path, start: float, dur: float) -> bool:
         return False
 
 
+TOPIC_KEYWORD = ""  # 動画全体のテーマ（英語）。映像探しの最後の手がかり
+CURRENT_SUBJECT = ""  # いま探しているシーンの主役の言葉。素材のタグにこれが1つも入っていなければ使わない
+
+
+def matches_subject(tags: str) -> bool:
+    """素材のタグに、シーンの主役の言葉（またはテーマの言葉）が入っているか。"""
+    subj = _words(CURRENT_SUBJECT) - {"japan", "japanese"}
+    if not subj:
+        return True
+    return bool(subj & _words(tags))
+
+
+def subject_of(keyword: str, n: int = 3) -> str:
+    """検索語から「主役の言葉」を取り出す（固有名詞を優先して最大 n 語）。例: Tokyo Imperial Palace gate → Tokyo Imperial Palace"""
+    words = [w for w in (keyword or "").split() if w.lower() not in SMALL_WORDS and w.lower() not in STOP_EN]
+    proper = [w for w in words if (w[:1].isupper() or re.search(r"\d|[A-Z]{2,}", w))
+              and w.lower() not in ("japan", "japanese")]  # 「日本の」だけでは主役にならない
+    pick = proper[:n] if proper else words[-n:]
+    return " ".join(pick)
+
+
+def scene_queries(t: dict) -> list[str]:
+    """シーンの映像を探す検索語の候補。どの候補にも、必ずそのシーンの主役の言葉を入れる
+    （「古い石の建物」のような、場面と関係ない一般的な言葉だけでは探さない）。"""
+    subj = subject_of(t.get("search_keyword", ""))
+    vk = (t.get("video_keyword") or "").strip()
+    cands = []
+    if vk:
+        vk_words = _words(vk)
+        cands.append(vk if (not subj or vk_words & _words(subj)) else f"{subj} {vk}")
+    if t.get("search_keyword"):
+        cands.append(" ".join(t["search_keyword"].split()[:5]))
+    if subj:
+        cands.append(subj)
+    if TOPIC_KEYWORD and subj and not _words(subj) & _words(TOPIC_KEYWORD):
+        cands.append(f"{TOPIC_KEYWORD} {subj.split()[-1]}")  # テーマ＋主役（例: Japanese Imperial Family carriage）
+    if TOPIC_KEYWORD:
+        cands.append(TOPIC_KEYWORD)  # 最後の手がかり：動画全体のテーマ
+    cands = [" ".join(c.split()[:6]) for c in cands if c.strip()]
+    if needs_japan(t):
+        cands = [japan_query(c) for c in cands]
+    return list(dict.fromkeys(cands))
+
+
 def _kw_variants(keyword: str) -> list[str]:
-    """検索語の候補：長すぎると見つからないので4語までに縮め、だめなら最後の2語で探す。"""
+    """（写真の検索用）検索語と、その主役の言葉だけの短い検索語。主役の言葉は必ず残す。"""
     words = (keyword or "").split()
-    return list(dict.fromkeys(k for k in (" ".join(words[:4]), _shorter(keyword)) if k))
+    return list(dict.fromkeys(k for k in (" ".join(words[:5]), subject_of(keyword)) if k))
 
 
 def concat_clips(parts: list[Path], out: Path, need: float) -> bool:
@@ -1512,10 +1563,10 @@ def get_scene_clip(t: dict, used: set, sources: list[str] | None = None) -> bool
     if out.exists() and out.with_suffix(".jpg").exists():
         t["video"], t["image"] = str(out), str(out.with_suffix(".jpg"))
         return True
-    vkws = _kw_variants(t.get("video_keyword") or t["search_keyword"])
-    skws = _kw_variants(t["search_keyword"])
-    if needs_japan(t):  # 日本の場所の場面：素材サイトは「Japan ○○」で探す
-        vkws = list(dict.fromkeys([japan_query(k) for k in vkws] + [japan_query(k) for k in skws]))
+    global CURRENT_SUBJECT
+    CURRENT_SUBJECT = f"{subject_of(t.get('search_keyword', ''))} {TOPIC_KEYWORD}"
+    vkws = scene_queries(t)                      # 素材サイト用：どれも主役の言葉入り
+    skws = _kw_variants(t["search_keyword"]) + ([TOPIC_KEYWORD] if TOPIC_KEYWORD else [])
     tries = []
     order = [s_ for s_ in (sources or IMAGE_SOURCES) if s_.endswith("_video")]
     if "wikimedia_video" in order and not is_specific(t["search_keyword"]) and not needs_japan(t):  # 一般的な場面は動画素材サイトを先に
@@ -1600,7 +1651,7 @@ def get_scene_image(prompt: str, keyword: str, path: Path, seed: int, used: set 
         return path
     used = used if used is not None else set()
     tries = []
-    for kw in dict.fromkeys(k for k in (keyword.strip(), _shorter(keyword)) if k):
+    for kw in dict.fromkeys(_kw_variants(keyword) + ([TOPIC_KEYWORD] if TOPIC_KEYWORD else [])):
         for src in IMAGE_SOURCES:
             if src == "wikimedia":
                 tries.append(("Wikimedia", lambda kw=kw: fetch_wikimedia(kw, used)))
@@ -1787,6 +1838,8 @@ def find_footage(t: dict, used: set, base_seed: int) -> bool:
     """シーンの映像を探す。日本の場所の場面は「本物の映像（Wikimedia）→ 本物の写真（Wikimedia）→ 日本と分かる素材」、
     それ以外は「動画素材 → 写真」の順。見つかれば t["image"]（と動画なら t["video"]）を入れて True。"""
     path = IMG_DIR / f"scene_{t['index']:03d}.jpg"
+    global CURRENT_SUBJECT
+    CURRENT_SUBJECT = f"{subject_of(t.get('search_keyword', ''))} {TOPIC_KEYWORD}"
 
     def photo(sources: list[str]) -> bool:
         global IMAGE_SOURCES
@@ -3125,6 +3178,8 @@ def main():
 
         tts = TTS()
         timeline, narration_path = build_timeline(script, tts)
+        global TOPIC_KEYWORD
+        TOPIC_KEYWORD = (script.topic_keyword or "").strip()
         seed = random.randint(1, 10_000_000)
         generate_images(timeline, seed)
         verify_footage(timeline, seed)
