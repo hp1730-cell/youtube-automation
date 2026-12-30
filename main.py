@@ -506,6 +506,45 @@ def web_search_snippets(max_chars: int = 6000) -> str:
     return text
 
 
+def wikipedia_articles(max_chars: int = 12000) -> str:
+    """日本語版ウィキペディアから、企画に関係する記事の本文を集める（無料・鍵不要）。
+    検索結果の短い要約文だけでは材料が足りず、台本が薄くなるのを防ぐ。"""
+    ua = {"User-Agent": "youtube-automation/1.0 (https://github.com/hp1730-cell/youtube-automation)"}
+    api = "https://ja.wikipedia.org/w/api.php"
+    title = INPUT_TITLE or re.sub(r"[*【】企画\d]", "", plan_text().splitlines()[0]).strip()
+    outline = [re.sub(r"^[\s　\d.、．]+", "", l).strip() for l in plan_text().splitlines()
+               if re.match(r"^[\s　]*\d+[.．、]", l)]
+    pages, out, total = [], [], 0
+    for q in [title] + outline[:4]:
+        q = re.sub(r"[！!？?「」『』【】…]", " ", q)[:80]
+        try:
+            res = requests.get(api, headers=ua, timeout=20, params={
+                "action": "query", "list": "search", "srsearch": q, "srlimit": 2, "format": "json"}).json()
+            for hit in res.get("query", {}).get("search", []):
+                if hit["title"] not in pages and not re.search(r"一覧|曖昧さ回避", hit["title"]):
+                    pages.append(hit["title"])
+        except Exception as e:
+            log.warning(f"ウィキペディアの検索に失敗（{q}）: {str(e)[:100]}")
+        time.sleep(1)
+    for name in pages[:5]:
+        try:
+            res = requests.get(api, headers=ua, timeout=20, params={
+                "action": "query", "prop": "extracts", "explaintext": 1, "titles": name, "format": "json"}).json()
+            text = next(iter(res.get("query", {}).get("pages", {}).values()), {}).get("extract", "")
+            text = re.sub(r"\n{2,}", "\n", text)
+            text = re.split(r"\n== (脚注|出典|参考文献|関連項目|外部リンク) ==", text)[0][:4000]
+            if len(text) > 200:
+                out.append(f"## ウィキペディア「{name}」\n{text}")
+                total += len(text)
+        except Exception as e:
+            log.warning(f"ウィキペディアの記事を取得できませんでした（{name}）: {str(e)[:100]}")
+        if total >= max_chars:
+            break
+        time.sleep(1)
+    log.info(f"ウィキペディア: {len(out)}記事・{total}文字（{', '.join(pages[:5])}）")
+    return "\n\n".join(out)[:max_chars]
+
+
 def research_topic() -> str:
     """企画に関する具体的な事実を集めた「取材メモ」を作る。
     台本を書く前に材料を揃えることで、抽象的で中身のない台本になるのを防ぐ。
@@ -513,7 +552,7 @@ def research_topic() -> str:
     from google.genai import types
     rules = """# 取材メモの要件
 - 企画の構成（章）ごとに見出しを立てる。
-- 各見出しの下に、具体的な事実を箇条書きで4〜8個。数字・年・人物・場所・具体的な事例・意外なエピソードを優先する。
+- 各見出しの下に、具体的な事実を箇条書きで6〜10個。数字・年・人物・場所・具体的な事例・意外なエピソードを優先する。
 - 視聴者が「へえ」と思う意外な事実を、全体で5つ以上含める。
 - 諸説ある内容は「諸説あり」と明記する。確認できなかったことは書かない。
 - 各事実の末尾に、情報源のサイト名を（）で付ける。
@@ -533,11 +572,14 @@ def research_topic() -> str:
     except Exception as e:
         log.warning(f"Google 検索付きのリサーチは使えませんでした（別の方法で続行）: {str(e)[:120]}")
 
-    # ② 無料の Web 検索結果をもとに、AI にまとめさせる
+    # ② ウィキペディアの記事本文＋無料の Web 検索結果をもとに、AI にまとめさせる
+    wiki = wikipedia_articles()
     snippets = web_search_snippets()
-    if snippets:
-        prompt = (base + "以下の Web 検索結果を主な材料にし、足りない部分はあなたの確かな知識で補ってください。"
-                  "検索結果と矛盾することは書かないでください。\n\n# Web 検索結果\n" + snippets + "\n\n" + rules)
+    if snippets or wiki:
+        prompt = (base + "以下のウィキペディアの記事本文と Web 検索結果を主な材料にし、足りない部分はあなたの確かな知識で"
+                  "補ってください。材料と矛盾することは書かないでください。記事本文にある具体的な数字・年・人物名・"
+                  "エピソードを、できるだけ多く拾ってください。\n\n# ウィキペディアの記事本文\n" + (wiki or "（なし）")
+                  + "\n\n# Web 検索結果\n" + (snippets or "（なし）") + "\n\n" + rules)
     else:
         prompt = base + "あなたの確かな知識をもとに、企画の各章で使える具体的な材料を集めてください。\n\n" + rules
     notes = llm_text(prompt, "企画のリサーチ")
@@ -576,6 +618,8 @@ def build_script_prompt(research: str, feedback: str = "") -> str:
 - このチャンネルで伸びたタイトルの言い方にならう：「12月に手取りが減る恐怖の理由」「天皇陛下が極寒の中で臨む真夜中の秘儀」
   「PC感染の時に電源を切ってはダメな理由」「60代から始める最強の血管を守る食事」。
 - 具体的な数字・意外な事実・「あなたの暮らしに関係ある」ことを1つ入れ、答えは書かずに続きを気にさせる。
+- ただし、台本の中身で裏付けられない言葉は使わない（公開されている行事を「秘密」と呼ぶ、台本に出てこない数字や
+  「税金の謎」を付け足す、など）。タイトルと中身がずれると、視聴者がすぐ離れてチャンネルの評価が下がる。
 
 # 構成・話し方の要件
 - ナレーションはすべて自然な日本語の話し言葉（です・ます調）。音声合成で読み上げるため、
@@ -585,7 +629,8 @@ def build_script_prompt(research: str, feedback: str = "") -> str:
 - ナレーションの合計は約{TARGET_CHARS}文字（±10%）。これが動画の長さを決めるので必ず守る。
 - 冒頭の2〜3シーンで、企画の「つかみ」の内容を使って視聴者の興味を強く引く。
 - 章は4〜6個。各章は6〜10シーン。1シーンのナレーションは1〜3文、40〜90文字。
-- 最後の章で要点をまとめ、最後のシーンで高評価とチャンネル登録を自然に促す。
+- 最後の章は、前の章の内容をくり返すまとめにせず、最後に1つ「へえ」と思う事実を足して締める。
+  高評価とチャンネル登録のお願いは、最後のシーンで1回だけ短く入れる（途中には入れない）。
 - expression は解説キャラの表情。通常の説明→normal、意外な事実→surprised、楽しい話題や締め→smile、
   問いかけや考察→thinking。normal のときだけ口が動くので、全体の6割以上は normal にし、
   ほかの表情は印象的な場面に絞って使う。
@@ -679,6 +724,8 @@ def generate_script() -> tuple[Script, Review, str]:
 
 
 MIN_SCRIPT_RATIO = float(os.getenv("MIN_SCRIPT_RATIO", "0.6"))  # 目標のこの割合に届かない台本では動画を作らない
+GOOD_SCORE = (7, 6)    # 企画との一致・具体性がこれ以上なら合格。届かなければ時間をおいて書き直す
+FLOOR_SCORE = (5, 5)   # 書き直してもこれを下回る台本では、動画を作らない
 SCRIPT_RETRY_WAIT_MIN = int(os.getenv("SCRIPT_RETRY_WAIT_MIN", "25"))  # AI が混んでいるとき、やり直すまで待つ分数
 
 
@@ -702,45 +749,63 @@ def generate_script_checked():
             _GEMINI_SKIP_UNTIL = 0.0
             continue
         n = count_chars(script)
-        if best is None or n > count_chars(best[0]):
-            best = (script, review, research)
-        if n >= TARGET_CHARS * MIN_SCRIPT_RATIO:
+        scored = review.relevance > 0 or review.specificity > 0  # 採点できなかったときは点数で判断しない
+        good = not scored or (review.relevance >= GOOD_SCORE[0] and review.specificity >= GOOD_SCORE[1])
+        floor = not scored or (review.relevance >= FLOOR_SCORE[0] and review.specificity >= FLOOR_SCORE[1])
+        long_ok = n >= TARGET_CHARS * MIN_SCRIPT_RATIO
+        rank = (long_ok and floor, review.relevance + review.specificity, n)
+        if best is None or rank > best[3]:
+            best = (script, review, research, rank)
+        if long_ok and good:
             return script, review, research
         if attempt == 2:
             break
-        log.warning(f"台本が短すぎます（{n}文字 / 目標 {TARGET_CHARS}文字）。{SCRIPT_RETRY_WAIT_MIN}分待って書き直します。")
-        notify_discord(f"⏳ AI が混み合っていて台本が短くなりました（{n}文字・約{n / CHARS_PER_MIN:.0f}分）。"
-                       f"{SCRIPT_RETRY_WAIT_MIN}分待って書き直します（{attempt + 1}/2回目）。")
+        why = (f"台本が短くなりました（{n}文字・約{n / CHARS_PER_MIN:.0f}分）" if not long_ok else
+               f"台本の中身が薄くなりました（企画との一致 {review.relevance}/10・具体性 {review.specificity}/10）")
+        log.warning(f"{why}。{SCRIPT_RETRY_WAIT_MIN}分待って書き直します。")
+        notify_discord(f"⏳ AI が混み合っていて{why}。{SCRIPT_RETRY_WAIT_MIN}分待って書き直します（{attempt + 1}/2回目）。")
         time.sleep(SCRIPT_RETRY_WAIT_MIN * 60)
         _GEMINI_SKIP_UNTIL = 0.0  # もう一度 Gemini から試す
     if best is None:
         raise RuntimeError(f"AI が混み合っていて、台本を書けませんでした（{str(last_err)[:150]}）。"
                            "時間をおいて同じ企画で作り直してください。")
+    if best[3][0]:  # 合格点には届かないが、最低ラインは超えている：一番良い台本で作る
+        log.warning("合格点に届く台本は書けませんでしたが、最低ラインは超えているため一番良い台本で作ります。")
+        return best[0], best[1], best[2]
     n = count_chars(best[0])
+    if n >= TARGET_CHARS * MIN_SCRIPT_RATIO:
+        raise RuntimeError(f"台本の中身が薄いため、動画を作らずに中止しました（企画との一致 {best[1].relevance}/10・"
+                           f"具体性 {best[1].specificity}/10）。別の企画を選ぶか、時間をおいて作り直してください。")
     raise RuntimeError(f"AI が混み合っていて、十分な長さの台本を書けませんでした（{n}文字 / 目標 {TARGET_CHARS}文字）。"
                        "短い動画は作らずに中止しました。時間をおいて同じ企画で作り直してください。")
+
+
+EXPAND_MAX_RATIO = float(os.getenv("EXPAND_MAX_RATIO", "1.5"))
 
 
 def expand_script(script: Script, research: str) -> Script:
     """台本が目標の文字数に届かないとき、短い章から順に1章ずつ書き足す。
     AI は長い文章を一度に書くと短くまとめがちなので、章単位に分けて確実に長さを出す。"""
+    written = count_chars(script)
+    # 書いた分の1.5倍までしか伸ばさない（それ以上は同じことの言い換え＝水増しになり、中身が薄くなる）
+    goal = min(TARGET_CHARS * 0.9, written * EXPAND_MAX_RATIO)
     for rnd in range(2):
         total = count_chars(script)
-        if total >= TARGET_CHARS * 0.9:
+        if total >= goal:
             break
-        per_ch = TARGET_CHARS / max(1, len(script.chapters))
+        per_ch = goal / max(1, len(script.chapters))
         log.info(f"台本が短いため章ごとに書き足します（{total}文字 / 目標 {TARGET_CHARS}文字、{rnd + 1}回目）")
         titles = "\n".join(f"{i + 1}. {c.title}" for i, c in enumerate(script.chapters))
         order = sorted(range(len(script.chapters)),
                        key=lambda i: sum(len(x.narration) for x in script.chapters[i].scenes))
         for i in order:
-            if count_chars(script) >= TARGET_CHARS * 0.95:
+            if count_chars(script) >= goal:
                 break
             ch = script.chapters[i]
             cur = sum(len(x.narration) for x in ch.scenes)
             if cur >= per_ch * 0.9:
                 continue
-            want = int(per_ch)
+            want = int(min(per_ch, cur * EXPAND_MAX_RATIO))
             prev_tail = script.chapters[i - 1].scenes[-1].narration if i > 0 else "（動画の冒頭）"
             next_head = script.chapters[i + 1].scenes[0].narration if i + 1 < len(script.chapters) else "（動画の締め）"
             current = "\n".join(f"- {x.narration}" for x in ch.scenes)
@@ -767,7 +832,8 @@ def expand_script(script: Script, research: str) -> Script:
 
 # 要件
 - 第{i + 1}章のナレーション合計を約{want}文字にする（{int(want * 0.9)}〜{int(want * 1.15)}文字）。これを必ず守る。
-- 今の内容は残したうえで、取材メモの具体的な事実（数字・事例・エピソード・理由・身近な例え）を足して深掘りする。
+- 今の内容は残したうえで、取材メモにあるまだ使っていない具体的な事実（数字・事例・エピソード・理由）を足して深掘りする。
+- 同じことを言い換えて繰り返す、抽象的なまとめを足す、などの水増しは禁止。足す事実が取材メモにないなら、無理に伸ばさず短いままでよい。
 - 他の章の内容と重複させない。前後の章とつながるようにする。
 - 1シーンは1〜3文、40〜90文字。シーン数は{max(6, round(want / 65))}前後。
 - ナレーションは自然な日本語の話し言葉（です・ます調）。記号・絵文字・括弧書きは使わない。
