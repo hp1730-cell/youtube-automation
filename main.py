@@ -1161,6 +1161,57 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
+# 見ればすぐ分かる有名な場所。ナレーションがその場所の話でないのに映ると、「皇居の話なのに金閣寺」のような
+# 明らかな間違いになるので、素材のタグや題名にこれが入っていたら使わない。
+#   (素材側の英語の言葉, その場所を指す日本語)
+LANDMARKS = [
+    (("kinkaku", "kinkakuji", "golden pavilion"), ("金閣",)),
+    (("ginkaku", "ginkakuji", "silver pavilion"), ("銀閣",)),
+    (("kiyomizu",), ("清水",)),
+    (("fushimi", "inari"), ("伏見", "稲荷")),
+    (("todaiji", "todai-ji", "daibutsu", "great buddha", "big buddha"), ("東大寺", "大仏")),
+    (("kamakura",), ("鎌倉",)),
+    (("himeji",), ("姫路",)),
+    (("osaka castle",), ("大阪城",)),
+    (("nagoya castle",), ("名古屋城",)),
+    (("matsumoto castle",), ("松本城",)),
+    (("sensoji", "senso-ji", "asakusa", "kaminarimon"), ("浅草", "雷門")),
+    (("itsukushima", "miyajima"), ("厳島", "宮島")),
+    (("tokyo tower",), ("東京タワー",)),
+    (("skytree",), ("スカイツリー",)),
+    (("mount fuji", "mt fuji", "mt. fuji", "fujisan"), ("富士",)),
+    (("meiji jingu", "meiji shrine"), ("明治神宮",)),
+    (("nikko", "toshogu"), ("日光", "東照宮")),
+    (("ise jingu", "ise shrine"), ("伊勢",)),
+    (("izumo taisha",), ("出雲大社",)),
+    (("kyoto",), ("京都",)),
+    (("nara",), ("奈良",)),
+    (("hiroshima", "atomic bomb dome"), ("広島", "原爆")),
+    (("shibuya", "shinjuku", "ginza", "akihabara"), ("渋谷", "新宿", "銀座", "秋葉原")),
+    # 日本の話で外国の建物が映るのも間違いになる
+    (("china", "chinese", "beijing", "forbidden city", "great wall", "shanghai", "hong kong"), ("中国", "北京", "香港")),
+    (("korea", "korean", "seoul", "gyeongbokgung"), ("韓国", "朝鮮", "ソウル")),
+    (("thailand", "thai", "bangkok", "vietnam", "cambodia", "angkor", "bali", "india", "nepal"),
+     ("タイ", "ベトナム", "カンボジア", "インド", "ネパール")),
+    (("buckingham", "versailles", "london", "paris", "eiffel", "new york", "white house"),
+     ("イギリス", "英国", "フランス", "パリ", "ロンドン", "アメリカ", "米国", "ホワイトハウス")),
+]
+SCENE_CONTEXT = ""  # いま映像を探しているシーンの話（ナレーション・章・動画のタイトル）
+
+
+def wrong_place(text: str, keyword: str = "") -> str:
+    """素材のタグ・題名に、このシーンで話していない有名な場所が入っていれば、その名前を返す。"""
+    low = " " + re.sub(r"[_\-,/.]", " ", (text or "").lower()) + " "
+    kw = (keyword or "").lower()
+    for en, jp in LANDMARKS:
+        for w in en:
+            if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", low):
+                if w in kw or any(j in SCENE_CONTEXT for j in jp):
+                    break  # このシーンで実際にその場所の話をしている
+                return w
+    return ""
+
+
 def fetch_wikimedia(keyword: str, used: set) -> tuple[bytes, str, str] | None:
     """Wikimedia Commons から、自由に使える横長の実写写真を探す。（画像, URL, 出典の一文）を返す。"""
     try:
@@ -1179,7 +1230,8 @@ def fetch_wikimedia(keyword: str, used: set) -> tuple[bytes, str, str] | None:
         meta = info.get("extmetadata") if isinstance(info.get("extmetadata"), dict) else {}  # 情報がないと [] で返る
         lic = _strip_html(meta.get("LicenseShortName", {}).get("value", ""))
         url = info.get("thumburl") or info.get("url")
-        if (info.get("mime") != "image/jpeg" or NOT_PHOTO.search(title) or not FREE_LICENSE.search(lic)
+        if (info.get("mime") != "image/jpeg" or NOT_PHOTO.search(title) or wrong_place(title, keyword)
+                or not FREE_LICENSE.search(lic)
                 or info.get("width", 0) < 1000 or info.get("width", 0) < info.get("height", 1) * 1.15
                 or not url or title in used):
             continue
@@ -1204,7 +1256,8 @@ def fetch_pixabay(keyword: str, used: set) -> tuple[bytes, str, str] | None:
             "safesearch": "true", "per_page": 15, "min_width": 1280})
         for hit in (res.json().get("hits", []) if res.ok else []):
             url, key = hit.get("largeImageURL"), f"pixabay_photo:{hit.get('id')}"
-            if url and key not in used:
+            if url and key not in used and relevant(keyword, hit.get("tags", "")) >= 1 \
+                    and not wrong_place(hit.get("tags", ""), keyword):
                 return requests.get(url, timeout=60).content, url, "Pixabay", key
     except Exception as e:
         log.warning(f"Pixabay エラー: {e}")
@@ -1246,7 +1299,7 @@ def fetch_wikimedia_video(keyword: str, used: set, need: float) -> tuple[str, fl
         meta = info.get("extmetadata") if isinstance(info.get("extmetadata"), dict) else {}  # 情報がないと [] で返る
         lic = _strip_html(meta.get("LicenseShortName", {}).get("value", ""))
         url, dur = info.get("url"), float(info.get("duration") or 0)
-        if (not str(info.get("mime", "")).startswith("video/") or NOT_PHOTO.search(title)
+        if (not str(info.get("mime", "")).startswith("video/") or NOT_PHOTO.search(title) or wrong_place(title, keyword)
                 or not FREE_LICENSE.search(lic) or info.get("width", 0) < 1280
                 or info.get("width", 0) < info.get("height", 1) * 1.2 or dur < min(need, 3)
                 or info.get("size", 0) > CLIP_MAX_MB << 20 or not url or title in used):
@@ -1286,6 +1339,7 @@ def near_duplicate(tags: str, user: str) -> bool:
 
 
 def remember_clip(tags: str, user: str) -> None:
+    log.info(f"　　素材のタグ: {tags[:80]}")  # 後から「何の映像だったか」を確かめられるように
     _SEEN_TAGS.append(_words(tags))
     if user:
         _SEEN_USERS[user] = _SEEN_USERS.get(user, 0) + 1
@@ -1310,6 +1364,9 @@ def fetch_pixabay_video(keyword: str, used: set, need: float) -> tuple[str, floa
         if (key in used or hit.get("duration", 0) < min(need, 3) or relevant(keyword, tags) < need_hits
                 or near_duplicate(tags, user)):
             continue  # 使用済み・短すぎる・検索語と関係ない・ほぼ同じ映像
+        if (place := wrong_place(tags, keyword)):
+            log.info(f"　　× 話と違う場所の映像なので使いません（{place}）: {tags[:60]}")
+            continue
         for size in ("medium", "large"):  # 1280〜1920 幅を優先（4K は重いので後回し）
             v = (hit.get("videos") or {}).get(size) or {}
             url = v.get("url")
@@ -1338,7 +1395,7 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
         tags = re.sub(r"[-/]", " ", str(v.get("url", "")))  # Pexels はページ URL に内容の言葉が入っている
         user = f"pexels:{(v.get('user') or {}).get('id')}"
         if (files and v.get("duration", 0) >= min(need, 3) and key not in used
-                and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user)):
+                and relevant(keyword, tags) >= 1 and not near_duplicate(tags, user) and not wrong_place(tags, keyword)):
             remember_clip(tags, user)
             return files[0]["link"], float(v["duration"]), "Pexels", key
     return None
@@ -1515,8 +1572,10 @@ def generate_images(timeline: list[dict], base_seed: int) -> None:
     used: set[str] = set()   # 同じ素材を何度も使わない
     prev = None
     videos = 0
+    global SCENE_CONTEXT
     for t in timeline:
         log.info(f"映像 {t['index'] + 1}/{len(timeline)}")
+        SCENE_CONTEXT = f"{INPUT_TITLE} {t.get('chapter_title', '')} {t.get('narration', '')}"
         if get_scene_clip(t, used):  # まず動画素材
             prev = t["image"]
             videos += 1
