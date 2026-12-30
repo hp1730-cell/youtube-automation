@@ -1383,6 +1383,8 @@ def fetch_pexels_video(keyword: str, used: set, need: float) -> tuple[str, float
         res = requests.get("https://api.pexels.com/videos/search", timeout=30,
                            headers={"Authorization": PEXELS_API_KEY},
                            params={"query": keyword[:100], "per_page": 15, "orientation": "landscape"})
+        if not res.ok:
+            log.warning(f"Pexels エラー {res.status_code}（401 なら鍵が正しくありません）")
         videos = res.json().get("videos", []) if res.ok else []
     except Exception as e:
         log.warning(f"Pexels エラー: {e}")

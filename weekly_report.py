@@ -99,7 +99,7 @@ def check_github() -> tuple[list[str], list[str]]:
         try:
             for job in gh(f"/repos/{REPO}/actions/runs/{run['id']}/jobs").get("jobs", []):
                 c = job.get("conclusion")
-                if c in (None, "skipped"):
+                if c in (None, "skipped", "cancelled"):  # cancelled＝重複した予備の起動を自動で取り消しただけ（失敗ではない）
                     continue
                 key = job["name"] if job["name"] in JOB_NAMES else "_other"  # ページ公開などは「その他」にまとめる
                 stats.setdefault(key, {}).setdefault(c, 0)
@@ -196,12 +196,18 @@ def check_keys() -> tuple[list[str], list[str]]:
         report("Pixabay", None)
 
     # Pexels（動画素材・任意）
-    key = os.getenv("PEXELS_API_KEY")
+    raw = os.getenv("PEXELS_API_KEY") or ""
+    key = re.sub(r"[^A-Za-z0-9]", "", raw)
+    if raw and key != raw.strip():
+        lines.append("⚠️ Pexels の鍵に、鍵以外の文字（日本語・全角文字・空白など）が混ざっています")
+        warnings.append("Pexels の鍵に余計な文字が混ざっています。Pexels のサイトで鍵をコピーし直して、"
+                        "Secrets の PEXELS_API_KEY に鍵だけを貼り直してください。")
     if key:
         try:
             r = requests.get("https://api.pexels.com/videos/search", headers={"Authorization": key},
                              params={"query": "sea", "per_page": 1}, timeout=30)
-            report("Pexels", r.ok, f"エラー {r.status_code}")
+            report("Pexels", r.ok, {401: "鍵が正しくありません（コピーし直して貼り直してください）"}.get(
+                r.status_code, f"エラー {r.status_code}"))
         except Exception as e:
             report("Pexels", False, str(e)[:80])
 
