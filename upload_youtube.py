@@ -138,7 +138,9 @@ def main():
            f"「{title}」\nhttps://studio.youtube.com/video/{video_id}/edit{thumb_note}\n"
            + ("\n".join(short_lines) + "\n" if short_lines else "")
            + "内容を確認してから YouTube Studio で公開してください。"
-           + ("ショートは本編を公開してから公開すると、説明欄のリンクが有効になります。" if short_lines else ""))
+           + ("ショートは本編を公開してから公開すると、説明欄のリンクが有効になります。" if short_lines else "")
+           + ("\n📅 本編は2日に1本なので、ショート1は今日、ショート2は明日（本編お休みの日）に公開するのがおすすめです。"
+              if len(short_lines) >= 2 else ""))
 
 
 if __name__ == "__main__":
