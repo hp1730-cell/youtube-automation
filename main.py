@@ -614,7 +614,13 @@ def build_script_prompt(research: str, feedback: str = "") -> str:
 - 政治を扱うときは中立を守る。特定の政党・政治家を応援も批判もせず、賛否が分かれる点は両方の主な理由を同じ重さで紹介し、
   判断は視聴者に任せる。事実（決定・数字・発言の記録）と意見・見通しを分けて話す。
 - 天皇家・皇室を扱うときは敬称を正しく付け、敬意のある言葉づかいにする。公式発表や歴史として確かなことだけを扱い、
-  私生活のうわさや憶測は入れない。
+  私生活のうわさや憶測は入れない。宮中祭祀などの神道の行事は、意味や歴史を説明するにとどめ、特定の宗教を過度にほめたり、
+  他の宗教を下げたりしない。
+- 特定の政党・政治団体・政治家を宣伝したり、ほめたたえたり、けなしたりしない。特定の個人・集団・国・民族・思想を
+  おとしめる表現も使わない（音声に使っている VOICEVOX のキャラクターの利用規約でも禁止されている）。
+- 健康・お金・法律の話は、一般的な知識の紹介にとどめ、個人への診断・治療・投資の指示のような言い方をしない。
+  解説キャラを医師や専門家のように名乗らせない。健康の話では最後に「気になる症状は医師に相談を」と一言添える。
+- 取材メモ（ウィキペディアやニュースなど）の文章をそのまま写さず、事実だけを使って自分の言葉で書く。
 
 # 動画タイトル（video_title）の要件
 - 20〜32文字。【初心者向け】【2026年最新】【徹底解説】のような飾り、「〜を徹底解説」「〜とは？」で終わる説明調は使わない。
@@ -942,13 +948,19 @@ def reading_fix(text: str) -> str:
     return _ACRONYM_RE.sub(lambda m: _ACRONYM_WORDS[m.group(1)], text)
 
 
+# 声優名（VirVox Project の規約の表記例「VOICEVOX:玄野武宏(CV:ガロ)」に合わせてクレジットに入れる）
+VOICE_CV = {"白上虎太郎": "可愛ユウ", "玄野武宏": "ガロ", "青山龍星": "みみっく=わんだぁぼっくす"}
+
+
 class TTS:
     def __init__(self):
         self.engine = "gtts"
         self.credit = ""
         if TTS_ENGINE == "voicevox" and self._wait_voicevox():
             self.engine = "voicevox"
-            self.credit = f"VOICEVOX:{self._speaker_name()}"
+            name = self._speaker_name()
+            cv = VOICE_CV.get(name.split("（")[0].split("(")[0])
+            self.credit = f"VOICEVOX:{name}" + (f"(CV:{cv})" if cv else "")
         log.info(f"音声エンジン: {self.engine} {self.credit}")
 
     def _wait_voicevox(self, timeout: int = 240) -> bool:
@@ -1161,7 +1173,9 @@ USED_SOURCES: set[str] = set()       # 実際に使った取り寄せ先
 # 図・地図・ロゴ・古い文書など、「写真」ではないものを名前で除く
 NOT_PHOTO = re.compile(r"map|logo|flag|diagram|chart|graph|coat.of.arms|emblem|seal|insignia|plan|drawing|sketch|"
                        r"stamp|document|scan|poster|cover|signature|icon|screenshot|\.svg|\.pdf|\.tif", re.I)
-FREE_LICENSE = re.compile(r"^(cc0( 1\.0)?|cc by(-sa)?( [\d.]+)?( [a-z]+)?|public domain|pd(-\S+)?)$", re.I)
+# 使ってよいライセンス：CC0・パブリックドメイン・CC BY（表示のみ）。
+# CC BY-SA（継承）は、使った動画全体を同じライセンスで公開する義務が生じうるため、収益化する動画では使わない。
+FREE_LICENSE = re.compile(r"^(cc0( 1\.0)?|cc by( [\d.]+)?( [a-z]+)?|public domain|pd(-\S+)?)$", re.I)
 
 
 def _strip_html(text: str) -> str:
@@ -2651,6 +2665,8 @@ def make_credits(tts: TTS) -> list[str]:
     credits = []
     if tts.credit:
         credits.append(f"音声: {tts.credit}")
+    credits.append("※この動画は、台本の作成と音声に AI を使って制作しています。内容は公開情報をもとにしていますが、"
+                   "最新の情報や詳しいことは公式の発表をご確認ください。")
     names = [n for n, k in (("Wikimedia Commons", "Wikimedia"), ("Pixabay", "Pixabay"), ("Pexels", "Pexels"))
              if k in USED_SOURCES]
     if names:
