@@ -259,12 +259,26 @@ JSON のみ: {{"duplicates": [{{"index": 企画案の番号, "past": "似てい�
         return {}
 
 
+# 本編は2日に1本（この日付から数えて偶数日目が本編の日）。ショートは本編の日に2本作り、1本ずつ毎日公開する
+LONG_EVERY_DAYS = int(os.getenv("LONG_EVERY_DAYS", "2"))
+LONG_START = datetime.fromisoformat(os.getenv("LONG_START_DATE", "2027-01-01")).date()
+
+
+def is_long_day(day=None) -> bool:
+    day = day or datetime.now(JST).date()
+    if LONG_EVERY_DAYS <= 1 or day < LONG_START:
+        return True
+    return (day - LONG_START).days % LONG_EVERY_DAYS == 0
+
+
 def today_slot():
-    """今日が特別枠の曜日なら (印, 指示) を返す。"""
-    wd = datetime.now(JST).weekday()
-    for day, label, rule in WEEKLY_SLOTS:
-        if day >= 0 and day == wd:
-            return label, (rule() if callable(rule) else rule)
+    """今日（本編がお休みだった前日も含む）が特別枠の曜日なら (印, 指示) を返す。"""
+    today = datetime.now(JST).date()
+    days = [today] + [today - timedelta(days=i) for i in range(1, LONG_EVERY_DAYS) if not is_long_day(today - timedelta(days=i))]
+    for d in days:  # 今日の枠を優先し、なければお休みだった日の枠を今日に回す
+        for day, label, rule in WEEKLY_SLOTS:
+            if day >= 0 and day == d.weekday():
+                return label, (rule() if callable(rule) else rule)
     return None
 
 
@@ -597,10 +611,31 @@ def main():
     if os.getenv("ACTION_MODE") == "watch_replies":  # 引き継ぎ：返信の待ち受けだけ
         wait_for_reply()
         return
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not is_long_day():
+        off_day_notice()  # 本編お休みの日：企画案は送らない（手動で起動したときは送る）
+        return
     if not wait_until_send_time():
         return
     send_plans()
     wait_for_reply()
+
+
+def off_day_notice() -> None:
+    """本編お休みの日のお知らせ（朝7時半以降に1回だけ）。"""
+    now = datetime.now(JST)
+    if now.hour * 60 + now.minute < 7 * 60 + 30:
+        log.info("本編お休みの日です（お知らせは朝7時半以降の回が送ります）。")
+        return
+    marker = f"{now.strftime('%m/%d')} は本編お休みの日です"
+    try:
+        if any(marker in m.get("content", "") for m in get_messages(limit=30)):
+            return
+    except Exception:
+        pass
+    post_message(f"🛌 **{marker}**（本編は2日に1本）\n"
+                 "昨日作ったショートの2本目を、今日公開してください。\n"
+                 "今日も本編を作りたいときは、GitHub の Actions から「analyze」を手動で実行すると企画案が届きます。")
+    log.info("本編お休みの日のお知らせを送りました。")
 
 
 def send_plans():
